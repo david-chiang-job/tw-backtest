@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import random
 from datetime import date, timedelta
@@ -10,6 +11,7 @@ DEFAULT_DAYS = 5878
 DEFAULT_SEED = 4
 PRICE_FILE = "taiex.csv"
 TOTAL_RETURN_FILE = "taiex-total-return.csv"
+VOLUME_FILE = "taiex-volume.csv"
 
 
 def _weekdays(start: str, days: int) -> list[date]:
@@ -82,14 +84,44 @@ def write_csv(directory, days: int = DEFAULT_DAYS, seed: int = DEFAULT_SEED, sta
     return p, t
 
 
+def generate_volume(days: int = DEFAULT_DAYS, seed: int = DEFAULT_SEED, start: str = "2003-01-02"):
+    """產生合成成交量列：(日期, 成交股數, 成交金額, 成交筆數)，供範例與測試使用。"""
+    rng = random.Random(seed + 1009)
+    dates = _weekdays(start, days)
+    rows = []
+    base_turn = 1.8e11
+    for d in dates:
+        shock = math.exp(rng.gauss(0.0, 0.28))
+        turnover = round(base_turn * shock, 2)
+        volume = round(turnover / rng.uniform(35.0, 55.0), 2)
+        tx = int(max(100_000, round(turnover / rng.uniform(140_000.0, 220_000.0))))
+        rows.append((d.isoformat(), volume, turnover, tx))
+    return rows
+
+
+def write_volume_csv(directory, days: int = DEFAULT_DAYS, seed: int = DEFAULT_SEED, start: str = "2003-01-02"):
+    """寫出 taiex-volume.csv，回傳檔案路徑。"""
+    rows = generate_volume(days, seed, start)
+    os.makedirs(directory, exist_ok=True)
+    v = os.path.join(directory, VOLUME_FILE)
+    with open(v, "w", encoding="utf-8", newline="") as f:
+        f.write("date,volume,turnover,transactions\n")
+        for d, vol, turn, tx in rows:
+            f.write(f"{d},{vol:.2f},{turn:.2f},{tx}\n")
+    return v
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="產生合成行情 CSV")
     ap.add_argument("--out", required=True, help="輸出資料夾")
     ap.add_argument("--days", type=int, default=DEFAULT_DAYS)
     ap.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    ap.add_argument("--with-volume", action="store_true", help="同時寫出合成成交量 taiex-volume.csv")
     a = ap.parse_args(argv)
     for p in write_csv(a.out, a.days, a.seed):
         print(p)
+    if a.with_volume:
+        print(write_volume_csv(a.out, a.days, a.seed))
 
 
 if __name__ == "__main__":
