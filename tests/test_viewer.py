@@ -21,6 +21,7 @@ from twbacktest.signals import build_signals
 from twbacktest.synthetic import write_csv, write_volume_csv
 from twbacktest.viewer_bundle import SCHEMA_VERSION, build_viewer_bundle, validate_viewer_bundle
 from twbacktest.viewer_config import (
+    ViewerCosts,
     BucketSpec,
     load_presets_dir,
     load_viewer_config,
@@ -312,6 +313,124 @@ class TomorrowSignalInverseTest(unittest.TestCase):
         )
         self.assertEqual(r_pend["conditions"][0]["execution_mode"], "next_open_confirmed")
         self.assertEqual(r_pend["conditions"][0]["action"], "sell")
+
+    def test_right_shoulder_optional_filters_and_next_open_breakeven(self):
+        # 驗證 require_black_candle、max_drawdown_from_peak、shoulder_min_gap/max_gap 與次日開盤保本保護
+        n = 160
+        closes = np.full(n, 100.0, dtype=np.float64)
+        for i in range(1, 90):
+            closes[i] = closes[i - 1] * 1.001
+        # 90..95: 形成跌破 20MA 之前低 L1 (index 95)
+        closes[90:96] = closes[89] * np.array([0.99, 0.985, 0.98, 0.975, 0.97, 0.965])
+        # 96..110: 反彈 >= 2% 但不超過前高 H1
+        for i in range(96, 111):
+            closes[i] = closes[95] * (1.0 + 0.025 * (i - 95) / 15.0)
+        # 111..114: 回落
+        for i in range(111, 115):
+            closes[i] = closes[i - 1] * 0.996
+        # 115: 右肩破前低 L1 的放量黑 K（gap = 20 ∈ [8, 45]，回撤約 -5% > -12%）
+        closes[115] = closes[95] * 0.97
+        closes[116:] = closes[115] * 1.01
+
+        opens = closes.copy()
+        opens[115] = closes[115] * 1.02  # 黑 K
+        highs = np.maximum(opens, closes) * 1.002
+        lows = np.minimum(opens, closes) * 0.998
+        turns = np.full(n, 2.0e11, dtype=np.float64)
+        turns[115] = 4.0e11  # 量比 2.0x
+
+        dates = np.array(["2024-01-01"] * n, dtype="datetime64[D]") + np.arange(n)
+        src = SourceFile("syn.csv", "0" * 64, str(dates[0]), str(dates[-1]), n)
+        mkt = Market(dates, opens, highs, lows, closes, src, src, volume=turns / 100.0, turnover=turns, volume_source=src)
+
+        def _run_with_exit(exit_rule, custom_mkt=mkt):
+            preset = parse_preset({
+                "meta": {"id": "rsb_test", "name": "RSB Test", "order": 1},
+                "buckets": [{
+                    "name": "B1",
+                    "weight": 1.0,
+                    "entry": {"type": "ma_below", "days": 2, "threshold": 0.50, "fill": "touch"},
+                    "exit": exit_rule,
+                }],
+            }, source_name="rsb.toml")
+            return simulate_preset(preset, custom_mkt, Account(cash=1_000_000.0), ViewerCosts())
+
+        base_exit = {
+            "type": "right_shoulder_breakdown",
+            "ma_days": 20,
+            "lookback_peak": 40,
+            "max_drawdown_from_peak": -0.12,
+            "require_black_candle": True,
+            "shoulder_min_gap": 8,
+            "shoulder_max_gap": 45,
+            "shoulder_rebound_min": 0.015,
+            "vol_window": 20,
+            "vol_ratio_min": 1.3,
+            "drop_sigma_window": 20,
+            "drop_sigma_min": 2.0,
+            "min_profit": 0.0,
+            "fill": "close_next_open",
+        }
+        # 正向案例：115 確認、116 開盤賣出
+        res_ok = _run_with_exit(base_exit)
+        sells = [t for t in res_ok.trades if t.side == "sell"]
+        self.assertEqual(len(sells), 1)
+        self.assertEqual(sells[0].day_index, 116)
+
+        # 負向控制 1：改為紅 K（close > open）應被 require_black_candle 擋下
+        opens_red = opens.copy()
+        opens_red[115] = closes[115] * 0.99
+        mkt_red = Market(dates, opens_red, np.maximum(opens_red, closes) * 1.002, np.minimum(opens_red, closes) * 0.998, closes, src, src, volume=turns / 100.0, turnover=turns, volume_source=src)
+        res_red = _run_with_exit(base_exit, custom_mkt=mkt_red)
+        self.assertEqual([t for t in res_red.trades if t.side == "sell"], [])
+
+        # 負向控制 2：max_drawdown_from_peak 設為 -0.02（已跌超 2% 不追殺）應擋下
+        tight_dd = dict(base_exit, max_drawdown_from_peak=-0.02)
+        res_dd = _run_with_exit(tight_dd)
+        self.assertEqual([t for t in res_dd.trades if t.side == "sell"], [])
+
+        # 負向控制 3：次日開盤跳空跌破成本應被保本保護取消賣出
+        opens_gap = opens.copy()
+        opens_gap[116] = 80.0
+        mkt_gap = Market(dates, opens_gap, np.maximum(opens_gap, closes) * 1.002, np.minimum(opens_gap, closes) * 0.998, closes, src, src, volume=turns / 100.0, turnover=turns, volume_source=src)
+        res_gap = _run_with_exit(base_exit, custom_mkt=mkt_gap)
+        self.assertEqual([t for t in res_gap.trades if t.side == "sell"], [])
+
+        # 明日觸發反推：在尚未形成右肩結構時回傳 trigger_price=None
+        flat_closes = [100.0 + i * 0.2 for i in range(120)]
+        flat_mkt = _make_synthetic_market(flat_closes, turnovers=[2.0e11] * 120)
+        b = BucketSpec(name="B1", weight=1.0, entry={"type": "ma_below", "days": 20, "threshold": -0.10, "fill": "touch"}, exit=base_exit)
+        tmrw = compute_bucket_tomorrow(b, flat_mkt, BucketEndState("B1", 1.0, "holding", avg_cost=100.0))
+        self.assertIsNone(tmrw["conditions"][0]["trigger_price"])
+        self.assertIn("尚未形成有效右肩", tmrw["conditions"][0]["summary"])
+
+    def test_right_shoulder_config_validation_rejects_bad_optional_params(self):
+        base = {
+            "meta": {"id": "bad", "name": "Bad", "order": 1},
+            "buckets": [{
+                "name": "B1",
+                "weight": 1.0,
+                "entry": {"type": "ma_below", "days": 20, "threshold": -0.10},
+                "exit": {"type": "right_shoulder_breakdown", "ma_days": 20, "shoulder_min_gap": 8},
+            }],
+        }
+        with self.assertRaises(ConfigError):
+            parse_preset(base, source_name="bad.toml")
+        base["buckets"][0]["exit"] = {
+            "type": "right_shoulder_breakdown",
+            "ma_days": 20,
+            "shoulder_min_gap": 20,
+            "shoulder_max_gap": 10,
+        }
+        with self.assertRaises(ConfigError):
+            parse_preset(base, source_name="bad.toml")
+        base["buckets"][0]["exit"] = {
+            "type": "right_shoulder_breakdown",
+            "ma_days": 20,
+            "require_black_candle": "yes",
+        }
+        with self.assertRaises(ConfigError):
+            parse_preset(base, source_name="bad.toml")
 
 
 class ViewerZeroLookaheadAndCliTest(unittest.TestCase):

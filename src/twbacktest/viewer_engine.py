@@ -129,6 +129,78 @@ def _ret_std_prev(close: np.ndarray, window: int) -> np.ndarray:
     return out
 
 
+def _right_shoulder_mask(
+    close: np.ndarray,
+    ma: np.ndarray,
+    lookback_hi: int = 60,
+    min_gap: int = 8,
+    max_gap: int = 45,
+    rebound_min: float = 0.015,
+) -> np.ndarray:
+    """兩段式右肩破底結構遮罩（嚴格零前視，只使用 <= t 收盤資料）。"""
+    n = len(close)
+    out = np.zeros(n, dtype=bool)
+    valid_ma = np.isfinite(ma)
+    for t in range(lookback_hi + max_gap, n):
+        if not valid_ma[t] or close[t] >= ma[t]:
+            continue
+        s0 = t - max_gap
+        s1 = t - min_gap
+        seg_c = close[s0 : s1 + 1]
+        seg_below = valid_ma[s0 : s1 + 1] & (seg_c < ma[s0 : s1 + 1])
+        if not np.any(seg_below):
+            continue
+        masked_c = np.where(seg_below, seg_c, np.inf)
+        i_low = s0 + int(np.argmin(masked_c))
+        l1 = float(close[i_low])
+        if close[t] >= l1 or i_low + 2 > t:
+            continue
+        reb = close[i_low + 1 : t]
+        h2 = float(np.max(reb))
+        if not ((h2 >= l1 * (1.0 + rebound_min)) or bool(np.any(reb > ma[i_low + 1 : t]))):
+            continue
+        p0 = max(0, i_low - lookback_hi)
+        h1 = float(np.max(close[p0 : i_low + 1]))
+        if h2 <= h1:
+            out[t] = True
+    return out
+
+
+def _tomorrow_right_shoulder_low(
+    close: np.ndarray,
+    ma: np.ndarray,
+    lookback_hi: int = 60,
+    min_gap: int = 8,
+    max_gap: int = 45,
+    rebound_min: float = 0.015,
+) -> float | None:
+    """檢查明日（索引 t = len(close)）是否已具備有效右肩前低結構；若有則回傳須跌破之前低 L1。"""
+    t = len(close)
+    if t < lookback_hi + max_gap:
+        return None
+    valid_ma = np.isfinite(ma)
+    s0 = t - max_gap
+    s1 = t - min_gap
+    seg_c = close[s0 : s1 + 1]
+    seg_below = valid_ma[s0 : s1 + 1] & (seg_c < ma[s0 : s1 + 1])
+    if not np.any(seg_below):
+        return None
+    masked_c = np.where(seg_below, seg_c, np.inf)
+    i_low = s0 + int(np.argmin(masked_c))
+    if i_low + 2 > t:
+        return None
+    l1 = float(close[i_low])
+    reb = close[i_low + 1 : t]
+    h2 = float(np.max(reb))
+    if not ((h2 >= l1 * (1.0 + rebound_min)) or bool(np.any(reb > ma[i_low + 1 : t]))):
+        return None
+    p0 = max(0, i_low - lookback_hi)
+    h1 = float(np.max(close[p0 : i_low + 1]))
+    if h2 > h1:
+        return None
+    return l1
+
+
 def _compute_metrics(
     dates: np.ndarray,
     equity: np.ndarray,
@@ -492,6 +564,18 @@ def _precompute_bucket_series(bucket: BucketSpec, market) -> dict:
             for d in range(n):
                 rh_close[d] = float(np.max(close[max(0, d - lp + 1) : d + 1]))
             series["exit_peak_close"] = rh_close
+        if "max_drawdown_from_peak" in ex:
+            lp = int(ex.get("lookback_peak", 60))
+            series["exit_dd_close"] = ta.rolling_drawdown(close, lp)
+        if "shoulder_min_gap" in ex:
+            series["exit_shoulder_mask"] = _right_shoulder_mask(
+                close,
+                series["exit_ma_close"],
+                lookback_hi=int(ex.get("lookback_peak", 60)),
+                min_gap=int(ex["shoulder_min_gap"]),
+                max_gap=int(ex["shoulder_max_gap"]),
+                rebound_min=float(ex.get("shoulder_rebound_min", 0.015)),
+            )
         if ("vol_window" in ex or "vol_ratio_min" in ex) and market.turnover is not None:
             vw = int(ex.get("vol_window", 20))
             vmed = _vol_median_prev(market.turnover, vw)
@@ -585,40 +669,43 @@ def _simulate_single_bucket(
         did_trade_today = False
         if pending_sell and units > 0:
             exec_p = o * (1.0 - slip)
-            gross = units * o
+            gross = units * exec_p
             fee = gross * raw_sf
             tax = gross * raw_tax
-            slip_cost = gross * slip
-            proceeds = gross - fee - tax - slip_cost
+            proceeds = gross - fee - tax
             trade_ret = (proceeds / (units * avg_cost) - 1.0) if (avg_cost and avg_cost > 0) else None
-            sold_q = units
-            cash += proceeds
-            units = 0.0
-            trades.append(
-                TradeRecord(
-                    date=str(dates[d]),
-                    day_index=d,
-                    side="sell",
-                    bucket=bucket.name,
-                    reason=pending_sell_reason,
-                    price=round(exec_p, 4),
-                    trigger=round(o, 4),
-                    qty=round(-sold_q, 4),
-                    fee=round(fee, 2),
-                    tax=round(tax, 2),
-                    trade_return=round(trade_ret, 6) if trade_ret is not None else None,
-                    position_after=0.0,
-                )
-            )
-            avg_cost = None
-            peak_close = None
-            trailing_active = False
-            armed_rebound = False
-            trough_close = None
-            has_exited_once = True
             pending_sell = False
+            reason_now = pending_sell_reason
             pending_sell_reason = ""
-            did_trade_today = True
+            if ex_min_profit is not None and trade_ret is not None and trade_ret < ex_min_profit - 1e-12:
+                pass  # 次日開盤未達最低獲利／保本門檻，取消本次賣出
+            else:
+                sold_q = units
+                cash += proceeds
+                units = 0.0
+                trades.append(
+                    TradeRecord(
+                        date=str(dates[d]),
+                        day_index=d,
+                        side="sell",
+                        bucket=bucket.name,
+                        reason=reason_now,
+                        price=round(exec_p, 4),
+                        trigger=round(o, 4),
+                        qty=round(-sold_q, 4),
+                        fee=round(fee, 2),
+                        tax=round(tax, 2),
+                        trade_return=round(trade_ret, 6) if trade_ret is not None else None,
+                        position_after=0.0,
+                    )
+                )
+                avg_cost = None
+                peak_close = None
+                trailing_active = False
+                armed_rebound = False
+                trough_close = None
+                has_exited_once = True
+                did_trade_today = True
 
         elif pending_buy and units == 0.0:
             exec_p = o * (1.0 + slip)
@@ -780,17 +867,27 @@ def _simulate_single_bucket(
 
                 if trailing_active:
                     stop_p = peak_close * (1.0 - pb)
-                    if ex_min_profit is not None:
-                        stop_p = max(stop_p, avg_cost * (1.0 + ex_min_profit))
-                    sell_line[d] = stop_p
+                    eff_keep = (1.0 - slip) * (1.0 - raw_sf - raw_tax)
+                    min_raw_p = (
+                        (avg_cost * (1.0 + ex_min_profit) / eff_keep) * (1.0 + 1e-9)
+                        if (ex_min_profit is not None and eff_keep > 0)
+                        else None
+                    )
+                    if min_raw_p is not None:
+                        sell_line[d] = max(stop_p, min_raw_p)
+                    else:
+                        sell_line[d] = stop_p
                     if ex_fill == "touch":
-                        if lower_ex <= stop_p:
+                        can_sell = True
+                        if min_raw_p is not None and (stop_p < min_raw_p or o < min_raw_p):
+                            can_sell = False
+                        if can_sell and lower_ex <= stop_p:
                             fill_p = o if o <= stop_p else stop_p
                             exec_p = fill_p * (1.0 - slip)
-                            gross = units * fill_p
+                            gross = units * exec_p
                             fee = gross * raw_sf
                             tax = gross * raw_tax
-                            proceeds = gross - fee - tax - gross * slip
+                            proceeds = gross - fee - tax
                             trade_ret = proceeds / (units * avg_cost) - 1.0
                             sold_q = units
                             cash += proceeds
@@ -875,11 +972,16 @@ def _simulate_single_bucket(
                 if np.isfinite(ma_c):
                     sell_line[d] = ma_c
                     ok = c < ma_c
-                    if ok and ex_min_profit is not None:
-                        ok = c >= avg_cost * (1.0 + ex_min_profit)
+                    if ok and ex.get("require_black_candle", False):
+                        ok = c < o
+                    if ok and "exit_shoulder_mask" in series:
+                        ok = bool(series["exit_shoulder_mask"][d])
                     if ok and "exit_peak_close" in series and "min_drawdown_from_peak" in ex:
                         pk = float(series["exit_peak_close"][d])
                         ok = np.isfinite(pk) and (c / pk - 1.0) <= float(ex["min_drawdown_from_peak"])
+                    if ok and "exit_dd_close" in series and "max_drawdown_from_peak" in ex:
+                        dd_c = float(series["exit_dd_close"][d])
+                        ok = not (np.isfinite(dd_c) and dd_c <= float(ex["max_drawdown_from_peak"]))
                     if ok and "exit_vol_ratio" in series:
                         vr = float(series["exit_vol_ratio"][d])
                         ok = np.isfinite(vr) and vr >= float(ex.get("vol_ratio_min", 1.0))
@@ -1156,6 +1258,32 @@ def compute_bucket_tomorrow(bucket: BucketSpec, market, state: BucketEndState) -
             else:
                 trig = last_close
             notes = [f"收盤跌破 {ma_days}MA"]
+            if ex.get("require_black_candle", False):
+                notes.append("收黑 K（收盤 < 開盤）")
+            shoulder_ready = True
+            if "shoulder_min_gap" in ex:
+                ma_series = ta.sma(close, ma_days)
+                l1 = _tomorrow_right_shoulder_low(
+                    close,
+                    ma_series,
+                    lookback_hi=int(ex.get("lookback_peak", 60)),
+                    min_gap=int(ex["shoulder_min_gap"]),
+                    max_gap=int(ex["shoulder_max_gap"]),
+                    rebound_min=float(ex.get("shoulder_rebound_min", 0.015)),
+                )
+                if l1 is not None:
+                    trig = min(trig, l1)
+                    notes.append(f"跌破右肩前低 {l1:,.2f}")
+                else:
+                    shoulder_ready = False
+                    notes.append("目前尚未形成有效右肩前低結構（明日不觸發）")
+            if "max_drawdown_from_peak" in ex:
+                lp = int(ex.get("lookback_peak", 60))
+                if n >= 1:
+                    pk_prev = float(np.max(close[max(0, n - (lp - 1)) : n]))
+                    mdd = float(ex["max_drawdown_from_peak"])
+                    dd_floor = pk_prev * (1.0 + mdd)
+                    notes.append(f"近{lp}日回撤未深於 {mdd * 100:.1f}%（收盤須高於 {dd_floor:,.2f}）")
             if "drop_sigma_window" in ex or "drop_sigma_min" in ex:
                 sw = int(ex.get("drop_sigma_window", 60))
                 if n > sw:
@@ -1175,17 +1303,22 @@ def compute_bucket_tomorrow(bucket: BucketSpec, market, state: BucketEndState) -
                     notes.append(f"量比 ≥ {vr_min:.2f}×")
             if min_profit is not None:
                 floor_p = avg_cost * (1.0 + min_profit)
-                notes.append(f"且須高於保本價 {floor_p:,.2f}")
+                notes.append(f"次日開盤須高於保本價 {floor_p:,.2f}")
             pct = trig / last_close - 1.0
+            summary = (
+                f"明日收盤 ≤ {trig:,.2f}（{pct * 100:+.2f}%）並符合量能／保本門檻，次日開盤賣出。"
+                if shoulder_ready
+                else "目前尚未形成有效右肩前低結構，明日不會觸發此減碼規則。"
+            )
             conditions.append({
                 "action": "sell",
                 "label": f"右肩破 {ma_days}MA 減碼",
                 "execution_mode": "close_confirm",
                 "execution_label": "收盤確認（次日開盤成交）",
-                "trigger_price": round(trig, 2),
-                "pct_from_close": round(pct, 6),
+                "trigger_price": round(trig, 2) if shoulder_ready else None,
+                "pct_from_close": round(pct, 6) if shoulder_ready else None,
                 "volume_note": "；".join(notes),
-                "summary": f"明日收盤 ≤ {trig:,.2f}（{pct * 100:+.2f}%）並符合量能／保本門檻，次日開盤賣出。",
+                "summary": summary,
             })
 
     return {
