@@ -292,6 +292,11 @@ def _validate_exit_rule(rule: dict, where: str) -> dict:
             "ma_days",
             "lookback_peak",
             "min_drawdown_from_peak",
+            "max_drawdown_from_peak",
+            "require_black_candle",
+            "shoulder_min_gap",
+            "shoulder_max_gap",
+            "shoulder_rebound_min",
             "vol_window",
             "vol_ratio_min",
             "drop_sigma_window",
@@ -311,6 +316,28 @@ def _validate_exit_rule(rule: dict, where: str) -> dict:
             dd = _check_num(rule["min_drawdown_from_peak"], "min_drawdown_from_peak", where)
             if not -0.95 < dd <= 0.0:
                 raise ConfigError(f"{where}：min_drawdown_from_peak 須介於 -0.95 與 0 之間")
+        if "max_drawdown_from_peak" in rule:
+            mdd = _check_num(rule["max_drawdown_from_peak"], "max_drawdown_from_peak", where)
+            if not -0.95 < mdd <= 0.0:
+                raise ConfigError(f"{where}：max_drawdown_from_peak 須介於 -0.95 與 0 之間")
+        if "require_black_candle" in rule:
+            if not isinstance(rule["require_black_candle"], bool):
+                raise ConfigError(f"{where}：require_black_candle 必須為布林值")
+        has_smin = "shoulder_min_gap" in rule
+        has_smax = "shoulder_max_gap" in rule
+        if has_smin != has_smax:
+            raise ConfigError(f"{where}：shoulder_min_gap 與 shoulder_max_gap 須成對提供")
+        if has_smin:
+            smin = _check_pos_int(rule["shoulder_min_gap"], "shoulder_min_gap", where, min_val=1)
+            smax = _check_pos_int(rule["shoulder_max_gap"], "shoulder_max_gap", where, min_val=2)
+            if smin >= smax:
+                raise ConfigError(f"{where}：shoulder_min_gap 必須小於 shoulder_max_gap")
+        if "shoulder_rebound_min" in rule:
+            if not has_smin:
+                raise ConfigError(f"{where}：shoulder_rebound_min 須搭配 shoulder_min_gap / shoulder_max_gap 使用")
+            srb = _check_num(rule["shoulder_rebound_min"], "shoulder_rebound_min", where)
+            if srb < 0.0:
+                raise ConfigError(f"{where}：shoulder_rebound_min 不可小於 0")
         if "vol_window" in rule or "vol_ratio_min" in rule:
             _check_pos_int(rule.get("vol_window", 20), "vol_window", where, min_val=2)
             vr = _check_num(rule.get("vol_ratio_min", 1.0), "vol_ratio_min", where)
