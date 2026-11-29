@@ -1,0 +1,33 @@
+# 範例 Preset 1：直接使用 tw-backtest 核心 [[tiers]] 規則（示意參數）
+[meta]
+id = "sample_tiers_ma"
+name = "均線乖離雙檔範例（tiers）"
+group = "核心檔位範例"
+description = "使用既有 [[tiers]] 與 touch 成交模型：180MA 負乖離買進、正乖離減碼（合成行情示意參數）。"
+status = "active"
+order = 10
+
+[fill]
+model = "touch"
+band = [0.10, 0.90]
+same_day = "buy_first"
+
+[[tiers]]
+name = "低檔買進"
+target_stock = 0.85
+reset = "new_high"
+
+[tiers.when]
+indicator = "ma_deviation"
+days = 180
+at_most = -0.10
+
+[[tiers]]
+name = "高檔減碼"
+target_stock = 0.30
+reset = "recross"
+
+[tiers.when]
+indicator = "ma_deviation"
+days = 180
+at_least = 0.20
