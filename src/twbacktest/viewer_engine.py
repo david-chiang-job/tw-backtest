@@ -90,12 +90,13 @@ def _touch_bounds(open_, high, low, close, band=(0.10, 0.90)):
 
 
 def _rolling_high_prev(close: np.ndarray, lookback: int) -> np.ndarray:
-    """第 d 天取 close[max(0, d-lookback)..d-1] 的最高價（不含當天）；d == 0 為 NaN。"""
+    """第 d 天取 close[d-lookback..d-1] 的最高價（不含當天）；d < lookback 為 NaN。"""
     n = len(close)
     out = np.full(n, np.nan, dtype=np.float64)
-    for d in range(1, n):
-        lo = max(0, d - lookback)
-        out[d] = float(np.max(close[lo:d]))
+    if n <= lookback:
+        return out
+    for d in range(lookback, n):
+        out[d] = float(np.max(close[d - lookback : d]))
     return out
 
 
@@ -252,11 +253,58 @@ def _compute_metrics(
     }
 
 
-def run_baseline_series(market, account: Account, costs: ViewerCosts) -> tuple[np.ndarray, dict]:
-    """透過核心 run_baseline_fills 計算全期開場全倉基準淨值曲線與績效。"""
+def _rule_warmup_days(rule: dict | None) -> int:
+    if not rule:
+        return 0
+    rtype = rule.get("type")
+    if rtype in ("ma_below", "ma_above"):
+        return int(rule.get("days", 0))
+    if rtype in ("drawdown_below", "drawdown_rebound"):
+        w = int(rule.get("lookback", 0))
+        if "atr_window" in rule or "atr_min_ratio" in rule:
+            w = max(w, int(rule.get("atr_window", 14)) + 1)
+        return w
+    if rtype == "right_shoulder_breakdown":
+        w = int(rule.get("ma_days", 0))
+        lp = int(rule.get("lookback_peak", 60))
+        if "shoulder_max_gap" in rule:
+            w = max(w, lp + int(rule["shoulder_max_gap"]))
+        elif "lookback_peak" in rule or "max_drawdown_from_peak" in rule:
+            w = max(w, lp)
+        if "vol_window" in rule or "vol_ratio_min" in rule:
+            w = max(w, int(rule.get("vol_window", 20)))
+        if "drop_sigma_window" in rule or "drop_sigma_min" in rule:
+            w = max(w, int(rule.get("drop_sigma_window", 60)) + 1)
+        return w
+    return 0
+
+
+def preset_warmup_days(preset: PresetConfig) -> int:
+    """回傳該 Preset 所有指標完成暖機所需之交易日索引（0 表示無須暖機）。"""
+    if preset.kind == "tiers":
+        cfg = preset.core_config
+        w = 0
+        for t in cfg.tiers:
+            params = t.when if isinstance(t.when, dict) else getattr(t.when, "params", {})
+            for k in ("days", "lookback", "window"):
+                if k in params and isinstance(params[k], int):
+                    w = max(w, int(params[k]))
+        return w
+    w = 0
+    for b in preset.buckets:
+        w = max(w, _rule_warmup_days(b.entry), _rule_warmup_days(b.reentry), _rule_warmup_days(b.exit))
+    return w
+
+
+def run_baseline_series(
+    market, account: Account, costs: ViewerCosts, *, start_idx: int = 0
+) -> tuple[np.ndarray, dict]:
+    """透過核心 run_baseline_fills 計算開場全倉基準淨值曲線與績效（可指定起算索引）。"""
     n = len(market.close)
+    s0 = max(0, min(int(start_idx), n - 1))
+    m = n - s0
     win = Windows(
-        starts=np.array([0], dtype=np.int64),
+        starts=np.array([s0], dtype=np.int64),
         ends=np.array([n - 1], dtype=np.int64),
         ptr=np.array([0, 1], dtype=np.int64),
         kind=np.array(["full"]),
@@ -264,24 +312,24 @@ def run_baseline_series(market, account: Account, costs: ViewerCosts) -> tuple[n
     )
     acc, fills = run_baseline_fills(market, win, account=account, costs=costs.to_core_costs(), threads=1)
     growth = cash_growth(market.dates, account.cash_rate)
-    equity = np.empty(n, dtype=np.float64)
+    equity = np.empty(m, dtype=np.float64)
     cash = float(account.cash)
     units = 0.0
     fi = 0
     total_fills = len(fills.day)
-    for d in range(n):
-        if d > 0:
+    for d in range(s0, n):
+        if d > s0:
             cash *= float(growth[d])
         while fi < total_fills and int(fills.day[fi]) == d:
             cash = float(fills.cash_after[fi])
             units = float(fills.units_after[fi])
             fi += 1
-        equity[d] = cash + units * float(market.close[d])
+        equity[d - s0] = cash + units * float(market.close[d])
 
     # 與核心終點淨值確認一致
     assert abs(equity[-1] - float(acc.nav[0, 0])) <= 1e-6
 
-    cal_days = max(1, int((market.dates[-1] - market.dates[0]).astype(np.int64)))
+    cal_days = max(1, int((market.dates[-1] - market.dates[s0]).astype(np.int64)))
     years = cal_days / DAYS_PER_YEAR
     mult = float(equity[-1]) / float(account.cash)
     cagr = (mult ** (1.0 / years) - 1.0) if mult > 0 else -1.0
@@ -302,6 +350,7 @@ def _simulate_tiers(
     market,
     account: Account,
     costs: ViewerCosts,
+    start_idx: int = 0,
 ) -> SimulationResult:
     """以 tw-backtest 核心執行 [[tiers]] 策略，並反推明日觸發價位。"""
     cfg = preset.core_config
@@ -310,8 +359,9 @@ def _simulate_tiers(
     cache = IndicatorCache(market.close)
     sig = build_signals([strat], market, cache=cache)
 
+    s0 = max(0, min(int(start_idx), n - 1))
     win = Windows(
-        starts=np.array([0], dtype=np.int64),
+        starts=np.array([s0], dtype=np.int64),
         ends=np.array([n - 1], dtype=np.int64),
         ptr=np.array([0, 1], dtype=np.int64),
         kind=np.array(["full"]),
@@ -338,8 +388,8 @@ def _simulate_tiers(
     tier_triggers = [tier_trigger(t, cache) for t in cfg.tiers]
     lag = 1 if cfg.fill.model == "close_next_open" else 0
 
-    for d in range(n):
-        if d > 0:
+    for d in range(s0, n):
+        if d > s0:
             cash *= float(growth[d])
         while fi < total_fills and int(fills.day[fi]) == d:
             t_idx = int(fills.tier[fi])
@@ -505,6 +555,13 @@ def _simulate_tiers(
         ],
     }
 
+    if s0 > 0:
+        equity = equity[s0:]
+        position = position[s0:]
+        for tr in trades:
+            tr.day_index -= s0
+        for ov in overlay_lines:
+            ov["values"] = ov["values"][s0:]
     return SimulationResult(
         equity=equity,
         position=position,
@@ -604,6 +661,7 @@ def _simulate_single_bucket(
     cash_rate: float,
     costs: ViewerCosts,
     color_idx: int = 0,
+    start_idx: int = 0,
 ) -> tuple[np.ndarray, np.ndarray, list[TradeRecord], list[dict], list[dict], BucketEndState, dict]:
     """模擬單一通用狀態機桶並反推明日條件。"""
     n = len(market.close)
@@ -648,8 +706,9 @@ def _simulate_single_bucket(
     ex_type = ex["type"]
     ex_min_profit = float(ex.get("min_profit", 0.0)) if "min_profit" in ex else None
 
-    for d in range(n):
-        if d > 0:
+    s0 = max(0, min(int(start_idx), n - 1))
+    for d in range(s0, n):
+        if d > s0:
             cash *= float(growth[d])
 
         o = float(open_[d])
@@ -1063,6 +1122,15 @@ def _simulate_single_bucket(
     )
 
     tomorrow_bucket = compute_bucket_tomorrow(bucket, market, end_state)
+    if s0 > 0:
+        equity = equity[s0:]
+        position = position[s0:]
+        for tr in trades:
+            tr.day_index -= s0
+        for ov in overlay_lines:
+            ov["values"] = ov["values"][s0:]
+        for sub in sub_indicators:
+            sub["values"] = sub["values"][s0:]
     return equity, position, trades, overlay_lines, sub_indicators, end_state, tomorrow_bucket
 
 
@@ -1337,11 +1405,14 @@ def _simulate_portfolio(
     market,
     account: Account,
     costs: ViewerCosts,
+    start_idx: int = 0,
 ) -> SimulationResult:
     """執行單桶狀態機或多桶組合策略。"""
     n = len(market.close)
-    total_equity = np.zeros(n, dtype=np.float64)
-    weighted_stock = np.zeros(n, dtype=np.float64)
+    s0 = max(0, min(int(start_idx), n - 1))
+    m = n - s0
+    total_equity = np.zeros(m, dtype=np.float64)
+    weighted_stock = np.zeros(m, dtype=np.float64)
     all_trades: list[TradeRecord] = []
     all_overlays: list[dict] = []
     all_subs: list[dict] = []
@@ -1351,7 +1422,7 @@ def _simulate_portfolio(
     for idx, b in enumerate(preset.buckets):
         b_cash0 = float(account.cash) * float(b.weight)
         eq, pos, trs, ovs, subs, es, tb = _simulate_single_bucket(
-            b, market, b_cash0, account.cash_rate, costs, color_idx=idx
+            b, market, b_cash0, account.cash_rate, costs, color_idx=idx, start_idx=s0
         )
         total_equity += eq
         weighted_stock += eq * pos
@@ -1391,10 +1462,12 @@ def simulate_preset(
     market,
     default_account: Account,
     default_costs: ViewerCosts,
+    *,
+    start_idx: int = 0,
 ) -> SimulationResult:
     """依 Preset 類型派發執行並回傳完整 SimulationResult。"""
     acc = preset.account or default_account
     cst = preset.costs or default_costs
     if preset.kind == "tiers":
-        return _simulate_tiers(preset, market, acc, cst)
-    return _simulate_portfolio(preset, market, acc, cst)
+        return _simulate_tiers(preset, market, acc, cst, start_idx=start_idx)
+    return _simulate_portfolio(preset, market, acc, cst, start_idx=start_idx)
