@@ -494,5 +494,56 @@ class ViewerZeroLookaheadAndCliTest(unittest.TestCase):
             self.assertEqual(len(b3["strategies"]), 3)
 
 
+class ViewerStartDateAndWarmupTest(unittest.TestCase):
+    def test_rolling_high_prev_requires_full_lookback(self):
+        from twbacktest.viewer_engine import _rolling_high_prev
+
+        close = np.arange(1.0, 20.0, dtype=np.float64)
+        rh = _rolling_high_prev(close, 5)
+        self.assertTrue(np.all(np.isnan(rh[:5])))
+        self.assertEqual(rh[5], 5.0)
+        self.assertEqual(rh[10], 10.0)
+
+    def test_start_date_auto_and_explicit_and_validation(self):
+        from dataclasses import replace
+
+        rng = np.random.default_rng(42)
+        closes = list(10000.0 * np.cumprod(1.0 + rng.normal(0.0005, 0.015, 320)))
+        market = _make_synthetic_market(closes)
+        vcfg = load_viewer_config(EXAMPLE_VIEWER_TOML)
+        presets = load_presets_dir(vcfg.presets_dir)
+
+        # auto: skips longest indicator warmup across presets
+        b_auto = build_viewer_bundle(replace(vcfg, start_date="auto"), presets, market)
+        self.assertGreater(b_auto["meta"]["start_date"], str(market.dates[0]))
+        n_auto = b_auto["meta"]["trading_days"]
+        self.assertEqual(len(b_auto["prices"]["dates"]), n_auto)
+        self.assertEqual(len(b_auto["baseline"]["equity"]), n_auto)
+        for s in b_auto["strategies"]:
+            self.assertEqual(len(s["equity"]), n_auto)
+            for tr in s["trades"]:
+                self.assertGreaterEqual(tr["day_index"], 0)
+                self.assertLess(tr["day_index"], n_auto)
+
+        # explicit YYYY-MM-DD
+        target_d = str(market.dates[100])
+        b_exp = build_viewer_bundle(replace(vcfg, start_date=target_d), presets, market)
+        self.assertEqual(b_exp["meta"]["start_date"], target_d)
+        self.assertEqual(b_exp["meta"]["trading_days"], len(market.dates) - 100)
+
+        # invalid start_date rejected
+        with tempfile.TemporaryDirectory() as td:
+            bad_cfg = os.path.join(td, "viewer.toml")
+            with open(bad_cfg, "w", encoding="utf-8") as f:
+                f.write(
+                    'title = "bad"\n'
+                    'start_date = "not-a-date"\n'
+                    '[presets]\ndir = "."\n'
+                    '[output]\nhtml = "out.html"\n'
+                )
+            with self.assertRaises(ConfigError):
+                load_viewer_config(bad_cfg)
+
+
 if __name__ == "__main__":
     unittest.main()

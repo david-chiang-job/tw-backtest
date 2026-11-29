@@ -10,6 +10,7 @@ import glob
 import os
 import tomllib
 from dataclasses import dataclass, field
+from datetime import date
 
 from . import synthetic
 from .config import Account, ConfigError, Costs, _check_account, _check_costs, _is_num, _parse_table, parse_config
@@ -43,6 +44,7 @@ class ViewerConfig:
     costs: ViewerCosts = field(default_factory=ViewerCosts)
     title: str = "tw-backtest Viewer"
     config_dir: str = "."
+    start_date: str | None = None
 
 
 @dataclass(frozen=True)
@@ -121,7 +123,7 @@ def load_viewer_config(
     if not isinstance(raw, dict):
         raise ConfigError("viewer 設定檔根節點必須是表")
 
-    known_top = {"title", "data", "presets", "output", "account", "costs"}
+    known_top = {"title", "start_date", "data", "presets", "output", "account", "costs"}
     extra_top = set(raw) - known_top
     if extra_top:
         raise ConfigError(f"viewer 設定檔不認得的區段：{sorted(extra_top)}")
@@ -129,6 +131,21 @@ def load_viewer_config(
     title = raw.get("title", "tw-backtest Viewer")
     if not isinstance(title, str) or not title.strip():
         raise ConfigError("title 必須是非空字串")
+
+    start_date_val: str | None = None
+    if "start_date" in raw and raw["start_date"] is not None:
+        raw_sd = raw["start_date"]
+        if not isinstance(raw_sd, str) or not raw_sd.strip():
+            raise ConfigError("start_date 必須為 'auto' 或 YYYY-MM-DD 格式字串")
+        sd_clean = raw_sd.strip()
+        if sd_clean.lower() == "auto":
+            start_date_val = "auto"
+        else:
+            try:
+                date.fromisoformat(sd_clean)
+            except ValueError as exc:
+                raise ConfigError(f"start_date 格式錯誤（須為 'auto' 或 YYYY-MM-DD）：{sd_clean!r}") from exc
+            start_date_val = sd_clean
 
     d_raw = raw.get("data", {})
     if not isinstance(d_raw, dict):
@@ -184,6 +201,7 @@ def load_viewer_config(
         costs=costs,
         title=title.strip(),
         config_dir=base_dir,
+        start_date=start_date_val,
     )
 
 
