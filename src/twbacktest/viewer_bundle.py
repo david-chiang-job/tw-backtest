@@ -1,7 +1,7 @@
 """ViewerBundle JSON 內部資料契約：徹底解耦回測引擎與前端繪圖。
 
 前端 HTML 渲染層只依賴此模組產出並驗證之 JSON 結構，不直接接觸回測核心；
-未來新增策略或指標只需擴充輸出之 overlay_lines / sub_indicators / tomorrow_signals。
+未來新增策略或指標只需擴充輸出之 overlay_lines / sub_indicators / tomorrow_signals / replay。
 """
 
 from __future__ import annotations
@@ -15,8 +15,9 @@ from importlib import metadata
 import numpy as np
 
 from .data import Market
-from .viewer_config import PresetConfig, ViewerConfig
-from .viewer_engine import _compute_metrics, preset_warmup_days, run_baseline_series, simulate_preset
+from .viewer_config import PortfolioStateConfig, PresetConfig, ViewerConfig
+from .viewer_engine import _compute_metrics, preset_warmup_days, run_baseline_series
+from .viewer_replay import align_as_of_date, run_matched_baseline_series, simulate_preset_full, simulate_preset_replay
 
 SCHEMA_VERSION = 1
 PACKAGE = "tw-backtest"
@@ -39,6 +40,7 @@ def build_viewer_bundle(
     market: Market,
     *,
     generated_at: str | None = None,
+    portfolio_state: PortfolioStateConfig | None = None,
 ) -> dict:
     """執行所有 Preset 並組裝標準 ViewerBundle JSON 字典。"""
     ts = generated_at or datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
@@ -63,18 +65,79 @@ def build_viewer_bundle(
         market, viewer_config.account, viewer_config.costs, start_idx=start_idx
     )
 
+    ps_meta = None
+    if portfolio_state is not None:
+        _, aligned_d, shifted = align_as_of_date(market.dates, portfolio_state.as_of_date)
+        ps_meta = {
+            "as_of_date_requested": portfolio_state.as_of_date,
+            "as_of_date_aligned": aligned_d,
+            "as_of_date_shifted": shifted,
+            "mode": portfolio_state.mode,
+            "has_cashflows": bool(portfolio_state.cashflows or portfolio_state.recurring_cashflow),
+        }
+
     strategies_out = []
     for preset in presets:
-        res = simulate_preset(preset, market, viewer_config.account, viewer_config.costs, start_idx=start_idx)
+        res = simulate_preset_full(preset, market, viewer_config.account, viewer_config.costs, start_idx=start_idx)
         eff_acc = preset.account or viewer_config.account
         eff_costs = preset.costs or viewer_config.costs
-        if eff_acc == viewer_config.account and eff_costs == viewer_config.costs:
+        has_lev_bucket = preset.kind != "tiers" and any(
+            abs(float(b.leverage) - 1.0) > 1e-12 or abs(float(b.annual_drag)) > 1e-12
+            for b in preset.buckets
+        )
+        strat_baseline = None
+        if has_lev_bucket:
+            b_eq, b_metrics, b_exp = run_matched_baseline_series(
+                preset, market, eff_acc, eff_costs, start_idx=start_idx
+            )
+            strat_baseline = {
+                "exposure": round(b_exp, 4),
+                "label": f"同曝險 {b_exp:.2f}× All-in" if abs(b_exp - 1.0) > 1e-4 else "開場 All-in",
+                "equity": _round_list(b_eq, 2),
+                "metrics": b_metrics,
+            }
+        elif eff_acc == viewer_config.account and eff_costs == viewer_config.costs:
             b_eq = baseline_eq
         else:
             b_eq, _ = run_baseline_series(market, eff_acc, eff_costs, start_idx=start_idx)
 
         metrics = _compute_metrics(view_dates, res.equity, b_eq, res.position, res.trades, eff_acc.cash)
-        strategies_out.append({
+
+        replay_dict = None
+        if portfolio_state is not None:
+            rep = simulate_preset_replay(
+                preset,
+                market,
+                viewer_config.account,
+                viewer_config.costs,
+                portfolio_state,
+                view_start_idx=start_idx,
+            )
+            if rep is not None:
+                raw_start = rep.as_of_index + start_idx
+                rep_dates = [str(d) for d in market.dates[raw_start:]]
+                replay_dict = {
+                    "as_of_date_requested": rep.as_of_date_requested,
+                    "as_of_date_aligned": rep.as_of_date_aligned,
+                    "as_of_date_shifted": rep.as_of_date_shifted,
+                    "as_of_index": int(rep.as_of_index),
+                    "mode": rep.mode,
+                    "initial_total": rep.initial_total,
+                    "total_injected": rep.total_injected,
+                    "dates": rep_dates,
+                    "equity": _round_list(rep.equity, 2),
+                    "position": _round_list(rep.position, 4),
+                    "effective_leverage": _round_list(rep.effective_leverage, 4),
+                    "trades": [asdict(t) for t in rep.trades],
+                    "cashflow_events": rep.cashflow_events,
+                    "bucket_snapshots": rep.bucket_snapshots,
+                    "tomorrow_signals": rep.tomorrow_signals,
+                    "metrics": rep.metrics,
+                    "rebalance_stats": rep.rebalance_stats,
+                    "baseline": rep.baseline,
+                }
+
+        strat_entry = {
             "id": preset.meta.id,
             "name": preset.meta.name,
             "group": preset.meta.group,
@@ -88,7 +151,12 @@ def build_viewer_bundle(
             "sub_indicators": res.sub_indicators,
             "metrics": metrics,
             "tomorrow_signals": res.tomorrow_signals,
-        })
+        }
+        if strat_baseline is not None:
+            strat_entry["baseline"] = strat_baseline
+        if replay_dict is not None:
+            strat_entry["replay"] = replay_dict
+        strategies_out.append(strat_entry)
 
     sources = {
         "price_index": asdict(market.price_index),
@@ -96,19 +164,23 @@ def build_viewer_bundle(
         "volume": asdict(market.volume_source) if market.volume_source is not None else None,
     }
 
+    meta_dict = {
+        "generated_at": ts,
+        "framework_version": _framework_version(),
+        "start_date": str(view_dates[0]),
+        "end_date": str(view_dates[-1]),
+        "trading_days": int(len(view_dates)),
+        "sources": sources,
+        "account": asdict(viewer_config.account),
+        "costs": asdict(viewer_config.costs),
+    }
+    if ps_meta is not None:
+        meta_dict["portfolio_state"] = ps_meta
+
     bundle = {
         "schema_version": SCHEMA_VERSION,
         "title": viewer_config.title,
-        "meta": {
-            "generated_at": ts,
-            "framework_version": _framework_version(),
-            "start_date": str(view_dates[0]),
-            "end_date": str(view_dates[-1]),
-            "trading_days": int(len(view_dates)),
-            "sources": sources,
-            "account": asdict(viewer_config.account),
-            "costs": asdict(viewer_config.costs),
-        },
+        "meta": meta_dict,
         "prices": {
             "dates": [str(d) for d in view_dates],
             "open": _round_list(market.open[start_idx:], 2),
@@ -167,6 +239,14 @@ def validate_viewer_bundle(bundle: dict) -> None:
         seen.add(sid)
         if len(s["equity"]) != n or len(s["position"]) != n:
             raise ValueError(f"策略 {sid!r} 的 equity/position 長度須與 dates ({n}) 一致")
+        if "replay" in s and s["replay"] is not None:
+            rep = s["replay"]
+            rdates = rep.get("dates")
+            if not isinstance(rdates, list) or not rdates:
+                raise ValueError(f"策略 {sid!r} 的 replay.dates 必須是非空清單")
+            rn = len(rdates)
+            if len(rep.get("equity", [])) != rn or len(rep.get("position", [])) != rn:
+                raise ValueError(f"策略 {sid!r} 的 replay equity/position 長度須與 replay.dates ({rn}) 一致")
 
 
 def write_viewer_bundle(bundle: dict, path: str) -> str:

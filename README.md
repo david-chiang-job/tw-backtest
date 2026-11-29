@@ -349,7 +349,7 @@ SVG 只從這四份檔畫成，所以也能不重跑回測重畫：
 命令列支援覆蓋路徑，方便接在既有的每日行情更新腳本尾端：
 
 ```text
-twbacktest viewer --config <viewer.toml> [--data-dir <行情資料夾>] [--presets-dir <策略資料夾>] [--output <輸出.html>] [--bundle-out <ViewerBundle.json>]
+twbacktest viewer --config <viewer.toml> [--data-dir <行情資料夾>] [--presets-dir <策略資料夾>] [--output <輸出.html>] [--portfolio-state <portfolio_state.toml>] [--bundle-out <ViewerBundle.json>]
 ```
 
 > **提醒**：請將自己的 `viewer.toml`、真實行情 CSV、私人 `presets/*.toml` 與產出 HTML 放於本 repo 外部，不要提交進公開儲存庫。
@@ -363,6 +363,16 @@ twbacktest viewer --config <viewer.toml> [--data-dir <行情資料夾>] [--prese
      - 進場：`ma_below`、`drawdown_below`、`drawdown_rebound`（右側反彈確認，選填 ATR 波動門檻）
      - 出場：`hold`、`trailing_stop`（移動停利含保本防線）、`right_shoulder_breakdown`（右肩破均線＋量比與波動跌幅門檻）、`ma_above`
   3. **多桶組合模式（`[[buckets]]`）**：將總資金依 `weight`（總和為 `1.0`）拆為多個獨立資金池，各桶可獨立宣告 `entry` / `exit` / `reentry`。
+
+### 自訂基準日現況輸入、槓桿與導流再平衡（`portfolio_state.toml`）
+
+- **多桶進階屬性（`[[buckets]]` 選填）**：每桶可宣告 `leverage`（預設 `1.0`）、`annual_drag`（年化費用拖累，日扣 `annual_drag / 252`）、`symbol`（標的標籤）、`fill_priority`（簡易總額模式歸桶順序，數字小優先）與 `guardrail_target`（槓桿超標降檔時資金轉入之目標桶名）。
+- **低頻導流與護欄再平衡（`[rebalance]`）**：除預設 `mode = "none"`（純獨立池）外，支援 `flow_only`（新資金優先補落後桶）與 `funnel_guardrail`（新資金補落後桶＋停利變現日超標現金撥現＋定期檢核槓桿桶超標 `guardrail_band` 且正報酬時次日開盤零虧損轉回目標桶），並支援 `core_cash_mode = "wait_entry" | "buy_now"` 與 `check_schedule = "month_start" | "payday" | "daily"`。
+- **外部現況檔（`--portfolio-state` 或 `viewer.toml` 頂層 `portfolio_state`）**：
+  - 指定任意基準日 `as_of_date`（非交易日自動對齊最近前交易日並於介面標示），指標一律用基準日前完整歷史預熱計算（零暖機失真、零前視）。
+  - **簡易總額模式**：填寫 `total_invested`、`total_cash` 與選填 `unrealized_return`，引擎依 `fill_priority` 自動歸桶並反推保本均價。
+  - **進階逐桶模式**：以 `[[buckets]]` 逐桶指定 `name`、`invested`（或 `units`）、`cash`、選填 `avg_cost`／`unrealized_return`、`peak_close`、`exited_once`、`armed`、`trough_close`；桶名不符之 Preset 自動略過重播並保留全期回測。
+  - **期間現金流**：可選填單筆 `[[cashflows]]` 與固定月投 `[recurring_cashflow]`，重播至最新日並於離線 HTML 置頂顯示基準日快照與明日各桶預估下單金額（範例見 `examples/viewer/portfolio_state.toml` 與 `examples/viewer/04_leveraged_funnel_sample.toml`）。
 
 ### 內部資料契約（`ViewerBundle` JSON）
 

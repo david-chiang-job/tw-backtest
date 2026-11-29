@@ -25,7 +25,7 @@ from .kernel import Accounts
 from .runner import run_strategies
 from .scoring import RANK_BY, WindowMetrics, rank, summarize
 from .viewer_bundle import build_viewer_bundle, write_viewer_bundle
-from .viewer_config import load_presets_dir, load_viewer_config
+from .viewer_config import load_portfolio_state, load_presets_dir, load_viewer_config
 from .viewer_html import write_viewer_html
 
 WINDOW_HEAD = ["strategy", "kind", "start", "end", "cycle"]
@@ -229,6 +229,7 @@ def cmd_viewer(a):
         data_dir=a.data_dir,
         presets_dir=a.presets_dir,
         output_html=a.output,
+        portfolio_state=a.portfolio_state,
     )
     presets = load_presets_dir(vcfg.presets_dir)
     price_path = os.path.join(vcfg.data.dir, vcfg.data.price_index)
@@ -246,7 +247,8 @@ def cmd_viewer(a):
             vol_path = default_vol
 
     market = load_market(price_path, tr_path, volume=vol_path)
-    bundle = build_viewer_bundle(vcfg, presets, market)
+    ps_cfg = load_portfolio_state(vcfg.portfolio_state) if vcfg.portfolio_state else None
+    bundle = build_viewer_bundle(vcfg, presets, market, portfolio_state=ps_cfg)
     out_html = write_viewer_html(bundle, vcfg.output_html)
     if a.bundle_out:
         write_viewer_bundle(bundle, a.bundle_out)
@@ -271,6 +273,7 @@ def main(argv=None):
     v.add_argument("--data-dir", help="覆蓋設定檔的 [data].dir（行情資料夾）")
     v.add_argument("--presets-dir", help="覆蓋設定檔的 [presets].dir（策略資料夾）")
     v.add_argument("--output", help="覆蓋設定檔的 [output].html（輸出 HTML 路徑）")
+    v.add_argument("--portfolio-state", help="選填：外部投資組合現況檔 portfolio_state.toml 路徑（覆蓋設定檔）")
     v.add_argument("--bundle-out", help="選填：另存 ViewerBundle JSON 供除錯或外部整合")
     v.set_defaults(fn=cmd_viewer)
     a = ap.parse_args(argv)

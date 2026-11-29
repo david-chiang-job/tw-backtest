@@ -1,0 +1,99 @@
+# 範例 Preset 4：含槓桿核心與低頻漏斗導流再平衡之四桶組合（純合成示意參數）
+[meta]
+id = "sample_leveraged_funnel"
+name = "四桶槓桿漏斗導流範例（示意）"
+group = "多桶組合"
+description = "示範各桶選填 leverage / annual_drag / fill_priority / guardrail_target 與 funnel_guardrail 低頻導流再平衡。"
+status = "active"
+order = 40
+
+[rebalance]
+mode = "funnel_guardrail"
+core_cash_mode = "buy_now"
+guardrail_band = 0.10
+check_schedule = "month_start"
+
+[[buckets]]
+name = "核心 1x"
+weight = 0.25
+symbol = "ETF-1X"
+leverage = 1.0
+fill_priority = 3
+
+[buckets.entry]
+type = "ma_below"
+days = 240
+threshold = -0.12
+fill = "touch"
+
+[buckets.exit]
+type = "hold"
+
+[[buckets]]
+name = "核心 2x"
+weight = 0.25
+symbol = "ETF-2X"
+leverage = 2.0
+annual_drag = 0.012
+fill_priority = 4
+guardrail_target = "核心 1x"
+
+[buckets.entry]
+type = "ma_below"
+days = 240
+threshold = -0.12
+fill = "touch"
+
+[buckets.exit]
+type = "hold"
+
+[[buckets]]
+name = "減碼機動層"
+weight = 0.25
+symbol = "ETF-TRIM"
+fill_priority = 2
+
+[buckets.entry]
+type = "ma_below"
+days = 240
+threshold = -0.12
+fill = "touch"
+
+[buckets.reentry]
+type = "drawdown_rebound"
+lookback = 45
+drawdown = -0.09
+rebound = 0.025
+fill = "touch"
+
+[buckets.exit]
+type = "right_shoulder_breakdown"
+ma_days = 50
+lookback_peak = 60
+min_drawdown_from_peak = -0.05
+vol_window = 20
+vol_ratio_min = 1.30
+drop_sigma_window = 60
+drop_sigma_min = 1.50
+min_profit = 0.05
+fill = "close_next_open"
+
+[[buckets]]
+name = "波段小桶"
+weight = 0.25
+symbol = "ETF-SWING"
+fill_priority = 1
+
+[buckets.entry]
+type = "drawdown_rebound"
+lookback = 45
+drawdown = -0.09
+rebound = 0.025
+fill = "touch"
+
+[buckets.exit]
+type = "trailing_stop"
+activate_gain = 0.10
+pullback = 0.05
+min_profit = 0.01
+fill = "touch"

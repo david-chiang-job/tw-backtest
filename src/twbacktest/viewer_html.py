@@ -348,6 +348,17 @@ table.trades tbody tr.selected { background: #dbeafe; }
   text-align: right;
   font-family: var(--mono);
 }
+  .replay-card { border-left: 4px solid var(--accent); background: #f8fbff; }
+  .replay-summary-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 10px; }
+  .replay-stat { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+  .replay-stat .k { font-size: 11px; color: var(--muted); }
+  .replay-stat .v { font-family: var(--mono); font-size: 15px; font-weight: 700; margin-top: 2px; }
+  .snapshot-table { width: 100%; border-collapse: collapse; font-size: 12px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .snapshot-table th, .snapshot-table td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left; }
+  .snapshot-table th { background: #f8fafc; color: var(--muted); font-weight: 600; }
+  .snapshot-table td.num, .snapshot-table th.num { text-align: right; font-family: var(--mono); }
+  .order-amt { display: inline-block; font-family: var(--mono); font-size: 12px; font-weight: 700; padding: 2px 7px; border-radius: 6px; background: #fef3c7; color: #92400e; }
+  .bucket-holdings { font-family: var(--mono); font-size: 12px; color: #334155; }
 </style>
 </head>
 <body>
@@ -376,6 +387,36 @@ table.trades tbody tr.selected { background: #dbeafe; }
 
 <main class="container">
   <section class="card strategy-banner" id="strategy-banner"></section>
+
+  <section class="card replay-card" id="replay-section" style="display:none;">
+    <div class="section-head">
+      <div>
+        <h2 id="replay-heading">自訂基準日現況與重播快照</h2>
+        <div id="replay-sub" style="font-size:12px;color:var(--muted);margin-top:2px;"></div>
+      </div>
+      <div class="btn-group" id="view-mode-buttons">
+        <button data-vmode="replay" class="active">基準日重播</button>
+        <button data-vmode="full">全期回測</button>
+      </div>
+    </div>
+    <div class="replay-summary-grid" id="replay-summary-grid"></div>
+    <div style="overflow-x:auto;">
+      <table class="snapshot-table">
+        <thead>
+          <tr>
+            <th>桶別</th>
+            <th>狀態</th>
+            <th class="num">目標 / 實際佔比</th>
+            <th class="num">持股市值</th>
+            <th class="num">待命現金</th>
+            <th class="num">合計</th>
+            <th class="num">未實現</th>
+          </tr>
+        </thead>
+        <tbody id="replay-snapshot-tbody"></tbody>
+      </table>
+    </div>
+  </section>
 
   <section class="card">
     <div class="section-head">
@@ -452,6 +493,7 @@ table.trades tbody tr.selected { background: #dbeafe; }
   const N = BUNDLE.prices.dates.length;
   const state = {
     stratIdx: 0,
+    viewMode: "replay",
     viewStart: 0,
     viewEnd: Math.max(0, N - 1),
     scale: "linear",
@@ -478,6 +520,27 @@ table.trades tbody tr.selected { background: #dbeafe; }
   const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
 
   function curStrat() { return BUNDLE.strategies[state.stratIdx]; }
+  function hasReplay() { const s = curStrat(); return !!(s && s.replay); }
+  function isReplayMode() { return hasReplay() && state.viewMode === "replay"; }
+  function activeTomorrow() { const s = curStrat(); return isReplayMode() ? s.replay.tomorrow_signals : s.tomorrow_signals; }
+  function activeTrades() {
+    const s = curStrat();
+    if (!isReplayMode()) return s.trades;
+    const off = Math.max(0, s.replay.as_of_index);
+    return s.replay.trades.map((t) => Object.assign({}, t, { day_index: t.day_index + off }));
+  }
+  function activeEquityAt(i) {
+    const s = curStrat();
+    if (!isReplayMode()) return s.equity[i];
+    const ri = i - s.replay.as_of_index;
+    return (ri >= 0 && ri < s.replay.equity.length) ? s.replay.equity[ri] : null;
+  }
+  function activePosAt(i) {
+    const s = curStrat();
+    if (!isReplayMode()) return s.position[i];
+    const ri = i - s.replay.as_of_index;
+    return (ri >= 0 && ri < s.replay.position.length) ? s.replay.position[ri] : null;
+  }
 
   function initHeader() {
     $("meta-info").textContent = `${BUNDLE.meta.start_date} ~ ${BUNDLE.meta.end_date} (${N} 交易日)`;
@@ -502,12 +565,47 @@ table.trades tbody tr.selected { background: #dbeafe; }
       });
       sel.appendChild(og);
     });
+    const firstRepIdx = BUNDLE.strategies.findIndex((s) => !!s.replay);
+    if (firstRepIdx >= 0) {
+      state.stratIdx = firstRepIdx;
+      sel.value = String(firstRepIdx);
+      state.viewMode = "replay";
+      const rep = BUNDLE.strategies[firstRepIdx].replay;
+      state.viewStart = Math.max(0, Math.min(N - 1, rep.as_of_index - 20));
+      state.viewEnd = N - 1;
+    }
+
     sel.addEventListener("change", () => {
       state.stratIdx = Number(sel.value);
       state.hiddenOverlays.clear();
       state.selectedTradeIdx = null;
+      if (hasReplay() && state.viewMode === "replay") {
+        const rep = curStrat().replay;
+        state.viewStart = Math.max(0, Math.min(N - 1, rep.as_of_index - 20));
+        state.viewEnd = N - 1;
+      }
       renderAll();
     });
+
+    const vmBox = $("view-mode-buttons");
+    if (vmBox) {
+      vmBox.addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-vmode]");
+        if (!btn) return;
+        state.viewMode = btn.dataset.vmode;
+        vmBox.querySelectorAll("button").forEach((b) => b.classList.toggle("active", b.dataset.vmode === state.viewMode));
+        if (isReplayMode()) {
+          const rep = curStrat().replay;
+          state.viewStart = Math.max(0, Math.min(N - 1, rep.as_of_index - 20));
+          state.viewEnd = N - 1;
+        } else {
+          state.viewStart = 0;
+          state.viewEnd = N - 1;
+        }
+        state.selectedTradeIdx = null;
+        renderAll();
+      });
+    }
 
     $("range-buttons").addEventListener("click", (e) => {
       const btn = e.target.closest("button[data-range]");
@@ -555,7 +653,7 @@ table.trades tbody tr.selected { background: #dbeafe; }
     const inpPct = $("intraday-pct");
     inpPrice.addEventListener("input", () => {
       const v = parseFloat(inpPrice.value);
-      const lastC = curStrat().tomorrow_signals.last_close;
+      const lastC = activeTomorrow().last_close;
       if (isFinite(v) && v > 0 && lastC > 0) {
         state.intradayPrice = v;
         inpPct.value = ((v / lastC - 1) * 100).toFixed(2);
@@ -567,7 +665,7 @@ table.trades tbody tr.selected { background: #dbeafe; }
     });
     inpPct.addEventListener("input", () => {
       const p = parseFloat(inpPct.value);
-      const lastC = curStrat().tomorrow_signals.last_close;
+      const lastC = activeTomorrow().last_close;
       if (isFinite(p) && lastC > 0) {
         const est = lastC * (1 + p / 100);
         state.intradayPrice = est;
@@ -601,19 +699,82 @@ table.trades tbody tr.selected { background: #dbeafe; }
     `;
   }
 
+  function renderReplaySnapshot() {
+    const sec = $("replay-section");
+    if (!hasReplay()) {
+      sec.style.display = "none";
+      return;
+    }
+    sec.style.display = "block";
+    const rep = curStrat().replay;
+    const vmBox = $("view-mode-buttons");
+    if (vmBox) {
+      vmBox.querySelectorAll("button").forEach((b) => b.classList.toggle("active", b.dataset.vmode === state.viewMode));
+    }
+    const shiftTxt = rep.as_of_date_shifted
+      ? `（輸入 ${rep.as_of_date_requested} 為非交易日，對齊最近前交易日 ${rep.as_of_date_aligned}）`
+      : "";
+    $("replay-heading").textContent = `基準日現況與重播快照（${rep.as_of_date_aligned} → ${BUNDLE.meta.end_date}）`;
+    const modeLabel = rep.mode === "simple" ? "簡易總額自動歸桶" : "進階逐桶指定";
+    const cfCount = (rep.cashflow_events || []).length;
+    $("replay-sub").textContent = `模式：${modeLabel}${shiftTxt} ｜ 重播天數：${rep.dates.length} 交易日 ｜ 期間現金流：${cfCount} 筆（合計 ${fmtNum(rep.total_injected, 0)}）`;
+
+    const tm = rep.tomorrow_signals;
+    const stats = [
+      { k: "基準日起始資金", v: fmtNum(rep.initial_total, 0) },
+      { k: "期間新資金注入", v: fmtNum(rep.total_injected, 0) },
+      { k: "最新總資產", v: fmtNum(tm.total_nav, 0) },
+      { k: "持股市值 / 現金", v: `${fmtNum(tm.total_market_value, 0)} / ${fmtNum(tm.total_cash, 0)}` },
+      { k: "總持股水位 / 實質曝險", v: `${fmtPct(tm.current_position, 1, false)} / ${fmtNum(tm.effective_leverage, 2)}×` },
+    ];
+    $("replay-summary-grid").innerHTML = stats.map((st) => `
+      <div class="replay-stat">
+        <div class="k">${st.k}</div>
+        <div class="v">${st.v}</div>
+      </div>
+    `).join("");
+
+    $("replay-snapshot-tbody").innerHTML = (rep.bucket_snapshots || []).map((b) => {
+      const symTag = b.symbol ? ` <span class="badge badge-gray">${esc(b.symbol)}</span>` : "";
+      const levTag = b.leverage && Math.abs(b.leverage - 1) > 1e-6 ? ` <span class="badge badge-amber">${b.leverage}×</span>` : "";
+      const assumeTag = b.cost_assumed ? ` <span class="badge badge-amber" title="未填平均成本，暫以基準日收盤估算">預設成本</span>` : "";
+      const urTxt = b.unrealized_return == null ? "—" : fmtPct(b.unrealized_return, 2);
+      const urCls = b.unrealized_return == null ? "" : (b.unrealized_return >= 0 ? "pos" : "neg");
+      return `
+        <tr>
+          <td><strong>${esc(b.bucket)}</strong>${symTag}${levTag}${assumeTag}</td>
+          <td>${esc(b.state_label)}</td>
+          <td class="num">${(b.target_weight * 100).toFixed(0)}% / ${(b.actual_weight * 100).toFixed(1)}%</td>
+          <td class="num">${fmtNum(b.market_value, 0)}</td>
+          <td class="num">${fmtNum(b.cash, 0)}</td>
+          <td class="num">${fmtNum(b.total_value, 0)}</td>
+          <td class="num ${urCls}">${urTxt}</td>
+        </tr>
+      `;
+    }).join("");
+  }
+
   function renderTomorrow() {
-    const tm = curStrat().tomorrow_signals;
-    $("tomorrow-heading").textContent = `明日觸發條件（基準收盤 ${tm.as_of_date}：${fmtNum(tm.last_close)}｜目前持股 ${fmtPct(tm.current_position, 1, false)}）`;
+    const tm = activeTomorrow();
+    const modeTag = isReplayMode() ? "【重播現況】" : "";
+    const levTxt = tm.effective_leverage != null ? `｜實質曝險 ${fmtNum(tm.effective_leverage, 2)}×` : "";
+    $("tomorrow-heading").textContent = `${modeTag}明日觸發條件與預估下單金額（基準收盤 ${tm.as_of_date}：${fmtNum(tm.last_close)}｜持股 ${fmtPct(tm.current_position, 1, false)}${levTxt}）`;
     const grid = $("tomorrow-grid");
     grid.innerHTML = tm.buckets.map((b) => {
       const stCls = b.state === "holding" ? "badge-blue" : (b.state === "armed" ? "badge-amber" : "badge-gray");
+      const symTag = b.symbol ? ` <span class="badge badge-gray">${esc(b.symbol)}</span>` : "";
+      const levTag = b.leverage && Math.abs(b.leverage - 1) > 1e-6 ? ` <span class="badge badge-amber">${b.leverage}×</span>` : "";
+      const holdLine = (b.total_value != null)
+        ? `<div class="bucket-holdings">持倉 ${fmtNum(b.market_value, 0)} ｜ 現金 ${fmtNum(b.cash, 0)} ｜ 實際佔比 ${fmtPct(b.actual_weight, 1, false)}</div>`
+        : "";
+      const assumeNote = b.cost_assumed ? ` <span class="badge badge-amber">成本以基準日估算</span>` : "";
       const costLine = b.avg_cost != null
-        ? `<div class="bucket-cost">均價 ${fmtNum(b.avg_cost)} ｜ 未實現 <span class="${b.unrealized_return >= 0 ? "pos" : "neg"}">${fmtPct(b.unrealized_return)}</span></div>`
+        ? `<div class="bucket-cost">均價 ${fmtNum(b.avg_cost)} ｜ 未實現 <span class="${b.unrealized_return >= 0 ? "pos" : "neg"}">${fmtPct(b.unrealized_return)}</span>${assumeNote}</div>`
         : `<div class="bucket-cost">目前無持倉</div>`;
       const condsHtml = (b.conditions && b.conditions.length)
         ? b.conditions.map((c) => {
-            const actCls = c.action === "buy" ? "badge-red" : (c.action === "sell" ? "badge-green" : (c.action === "arm_alert" ? "badge-amber" : "badge-gray"));
-            const actLabel = { buy: "買進", sell: "賣出", arm_alert: "警戒", hold: "持有" }[c.action] || c.action;
+            const actCls = c.action === "buy" ? "badge-red" : ((c.action === "sell" || c.action === "rebalance_sell") ? "badge-green" : (c.action === "arm_alert" ? "badge-amber" : "badge-gray"));
+            const actLabel = { buy: "買進", sell: "賣出", rebalance_sell: "護欄降檔", arm_alert: "警戒", hold: "持有" }[c.action] || c.action;
             const execCls = c.execution_mode === "intraday_touch" ? "badge-blue" : (c.execution_mode === "next_open_confirmed" ? "badge-red" : "badge-gray");
             let liveHtml = "";
             if (state.intradayPrice != null && c.trigger_price != null && c.action !== "hold") {
@@ -627,6 +788,13 @@ table.trades tbody tr.selected { background: #dbeafe; }
             const priceLine = c.trigger_price != null
               ? `<span class="cond-price">${fmtNum(c.trigger_price)}</span> <span style="font-family:var(--mono);font-size:12px;color:var(--muted);">(${fmtPct(c.pct_from_close)})</span>`
               : "";
+            let amtHtml = "";
+            if (c.estimated_order_amount != null && c.estimated_order_amount > 0) {
+              const prefix = c.action === "buy" ? "預估買進金額" : (c.action === "rebalance_sell" ? "預估降檔賣出" : "預估賣出金額");
+              amtHtml = `<span class="order-amt">${prefix} ${fmtNum(c.estimated_order_amount, 0)}</span>`;
+            } else if (c.standby_cash != null && c.standby_cash > 0 && c.action === "arm_alert") {
+              amtHtml = `<span class="order-amt">待命現金 ${fmtNum(c.standby_cash, 0)}</span>`;
+            }
             const noteLine = c.volume_note ? `<div class="cond-note">附加門檻：${esc(c.volume_note)}</div>` : "";
             return `
               <div class="cond-item">
@@ -634,6 +802,7 @@ table.trades tbody tr.selected { background: #dbeafe; }
                   <span class="badge ${actCls}">${actLabel}</span>
                   <span class="badge ${execCls}">${esc(c.execution_label)}</span>
                   ${priceLine}
+                  ${amtHtml}
                   ${liveHtml}
                 </div>
                 <div class="cond-summary">${esc(c.summary)}</div>
@@ -646,9 +815,10 @@ table.trades tbody tr.selected { background: #dbeafe; }
       return `
         <div class="bucket-card">
           <div class="bucket-head">
-            <span class="bucket-name">${esc(b.bucket)} <span class="badge badge-gray">${(b.weight * 100).toFixed(0)}%</span></span>
+            <span class="bucket-name">${esc(b.bucket)} <span class="badge badge-gray">${(b.weight * 100).toFixed(0)}%</span>${symTag}${levTag}</span>
             <span class="badge ${stCls}">${esc(b.state_label)}</span>
           </div>
+          ${holdLine}
           ${costLine}
           ${condsHtml}
         </div>
@@ -656,16 +826,41 @@ table.trades tbody tr.selected { background: #dbeafe; }
     }).join("");
   }
 
+  function activeBaseline() {
+    const s = curStrat();
+    if (isReplayMode() && s.replay && s.replay.baseline) {
+      return s.replay.baseline;
+    }
+    if (s.baseline) {
+      return s.baseline;
+    }
+    return {
+      exposure: 1.0,
+      label: "開場 All-in",
+      equity: BUNDLE.baseline.equity,
+      metrics: BUNDLE.baseline.metrics,
+    };
+  }
+  function activeBaselineEquityAt(viewIdx) {
+    const s = curStrat();
+    if (isReplayMode() && s.replay && s.replay.baseline) {
+      const off = viewIdx - s.replay.as_of_index;
+      return (off >= 0 && off < s.replay.baseline.equity.length) ? s.replay.baseline.equity[off] : null;
+    }
+    const bl = activeBaseline();
+    return bl.equity[viewIdx];
+  }
   function renderKpis() {
-    const m = curStrat().metrics;
-    const bm = BUNDLE.baseline.metrics;
+    const m = isReplayMode() ? curStrat().replay.metrics : curStrat().metrics;
+    const bl = activeBaseline();
+    const bm = bl.metrics;
     const exCls = m.excess_total_pp >= 0 ? "pos" : "neg";
     const cards = [
       { label: "策略總報酬 / 倍數", val: `${fmtPct(m.total_return)}`, sub: `${fmtNum(m.multiple, 3)}× ｜ 終值 ${fmtNum(m.final_nav, 0)}`, cls: m.total_return >= 0 ? "pos" : "neg" },
-      { label: "開場 All-in 基準", val: `${fmtPct(bm.total_return)}`, sub: `${fmtNum(bm.multiple, 3)}× ｜ 終值 ${fmtNum(bm.final_nav, 0)}`, cls: "" },
-      { label: "相對 All-in 超額", val: fmtPP(m.excess_total_pp), sub: `年化超額 ${fmtPP(m.excess_cagr_pp)}`, cls: exCls },
-      { label: "年化報酬 CAGR", val: fmtPct(m.cagr), sub: `All-in ${fmtPct(bm.cagr)}`, cls: "" },
-      { label: "最大回撤 MDD", val: `-${(m.max_drawdown * 100).toFixed(2)}%`, sub: `All-in -${(m.baseline_max_drawdown * 100).toFixed(2)}%`, cls: "" },
+      { label: `${bl.label} 基準`, val: `${fmtPct(bm.total_return)}`, sub: `${fmtNum(bm.multiple, 3)}× ｜ 終值 ${fmtNum(bm.final_nav, 0)}`, cls: "" },
+      { label: `相對 ${bl.label} 超額`, val: fmtPP(m.excess_total_pp), sub: `年化超額 ${fmtPP(m.excess_cagr_pp)}`, cls: exCls },
+      { label: "年化報酬 CAGR", val: fmtPct(m.cagr), sub: `${bl.label} ${fmtPct(bm.cagr)}`, cls: "" },
+      { label: "最大回撤 MDD", val: `-${(m.max_drawdown * 100).toFixed(2)}%`, sub: `${bl.label} -${(m.baseline_max_drawdown * 100).toFixed(2)}%`, cls: "" },
       { label: "交易次數與勝率", val: `${m.trade_count} 筆`, sub: `買 ${m.buy_count} / 賣 ${m.sell_count} ｜ 勝率 ${m.win_rate == null ? "—" : fmtPct(m.win_rate, 1, false)} ｜ 空手 ${fmtPct(m.flat_ratio, 1, false)}`, cls: "" },
     ];
     $("kpi-grid").innerHTML = cards.map((c) => `
@@ -678,7 +873,7 @@ table.trades tbody tr.selected { background: #dbeafe; }
   }
 
   function renderTradesTable() {
-    const trs = curStrat().trades;
+    const trs = activeTrades();
     $("trades-count").textContent = `${trs.length} 筆`;
     const tbody = $("trades-tbody");
     tbody.innerHTML = trs.map((t, idx) => {
@@ -702,7 +897,7 @@ table.trades tbody tr.selected { background: #dbeafe; }
       if (!tr) return;
       const idx = Number(tr.dataset.tidx);
       state.selectedTradeIdx = idx;
-      const dayIdx = curStrat().trades[idx].day_index;
+      const dayIdx = activeTrades()[idx].day_index;
       const pad = 90;
       state.viewStart = Math.max(0, dayIdx - pad);
       state.viewEnd = Math.min(N - 1, dayIdx + pad);
@@ -831,10 +1026,10 @@ table.trades tbody tr.selected { background: #dbeafe; }
     });
 
     // Holding position background shading (subtle)
-    const posArr = s.position;
     let segStart = -1;
     for (let i = sIdx; i <= eIdx + 1; i++) {
-      const holding = i <= eIdx && posArr[i] > 0.01;
+      const pv = i <= eIdx ? activePosAt(i) : null;
+      const holding = i <= eIdx && pv != null && pv > 0.01;
       if (holding && segStart < 0) segStart = i;
       else if (!holding && segStart >= 0) {
         const x1 = xOf(segStart);
@@ -868,8 +1063,17 @@ table.trades tbody tr.selected { background: #dbeafe; }
       parts.push(`<path d="${closePath}" fill="none" stroke="#111827" stroke-width="1.6"/>`);
     }
 
+    if (isReplayMode()) {
+      const aIdx = s.replay.as_of_index;
+      if (aIdx >= sIdx && aIdx <= eIdx) {
+        const ax = xOf(aIdx);
+        parts.push(`<line x1="${ax.toFixed(1)}" y1="${PAD.t}" x2="${ax.toFixed(1)}" y2="${H_MAIN - PAD.b}" stroke="#2563eb" stroke-width="1.5" stroke-dasharray="4,3"/>`);
+        parts.push(`<text x="${(ax + 4).toFixed(1)}" y="${PAD.t + 12}" font-size="11" font-weight="700" fill="#2563eb">基準日 ${esc(s.replay.as_of_date_aligned)}</text>`);
+      }
+    }
+
     // Trade markers
-    s.trades.forEach((t, idx) => {
+    activeTrades().forEach((t, idx) => {
       if (t.day_index < sIdx || t.day_index > eIdx) return;
       const x = xOf(t.day_index);
       const y = yOf(t.price);
@@ -901,16 +1105,29 @@ table.trades tbody tr.selected { background: #dbeafe; }
     const parts = [];
 
     if (state.subTab === "equity") {
-      $("sub-legend").innerHTML = `<span style="color:#2563eb;font-weight:700;">— 策略淨值</span> ｜ <span style="color:#64748b;">--- 開場 All-in 基準</span>（視窗起點歸一 = 1.00×）`;
-      const s0 = s.equity[sIdx] || 1;
-      const b0 = BUNDLE.baseline.equity[sIdx] || 1;
-      const sNorm = s.equity.map((v) => v / s0);
-      const bNorm = BUNDLE.baseline.equity.map((v) => v / b0);
+      const modeLbl = isReplayMode() ? "重播淨值" : "策略淨值";
+      const bl = activeBaseline();
+      $("sub-legend").innerHTML = `<span style="color:#2563eb;font-weight:700;">— ${modeLbl}</span> ｜ <span style="color:#64748b;">--- ${esc(bl.label)} 基準</span>（視窗起點歸一 = 1.00×）`;
+      const eqArr = Array.from({ length: N }, (_, idx) => activeEquityAt(idx));
+      const blArr = Array.from({ length: N }, (_, idx) => activeBaselineEquityAt(idx));
+      let normIdx = sIdx;
+      while (normIdx <= eIdx && (eqArr[normIdx] == null || eqArr[normIdx] <= 0)) normIdx++;
+      const s0 = (normIdx <= eIdx && eqArr[normIdx]) ? eqArr[normIdx] : 1;
+      const b0 = (normIdx <= eIdx && blArr[normIdx] != null && blArr[normIdx] > 0) ? blArr[normIdx] : 1;
+      const sNorm = eqArr.map((v) => (v != null ? v / s0 : null));
+      const bNorm = blArr.map((v, idx) => (eqArr[idx] != null && v != null ? v / b0 : null));
       let minV = Infinity, maxV = -Infinity;
       for (let i = sIdx; i <= eIdx; i++) {
-        minV = Math.min(minV, sNorm[i], bNorm[i]);
-        maxV = Math.max(maxV, sNorm[i], bNorm[i]);
+        if (sNorm[i] != null && isFinite(sNorm[i])) {
+          minV = Math.min(minV, sNorm[i]);
+          maxV = Math.max(maxV, sNorm[i]);
+        }
+        if (bNorm[i] != null && isFinite(bNorm[i])) {
+          minV = Math.min(minV, bNorm[i]);
+          maxV = Math.max(maxV, bNorm[i]);
+        }
       }
+      if (!isFinite(minV)) { minV = 0.95; maxV = 1.05; }
       const mPad = Math.max(0.05, (maxV - minV) * 0.08);
       const yMin = Math.max(0, minV - mPad);
       const yMax = maxV + mPad;
@@ -931,7 +1148,8 @@ table.trades tbody tr.selected { background: #dbeafe; }
         parts.push(`<line x1="${PAD.l}" y1="${y.toFixed(1)}" x2="${W - PAD.r}" y2="${y.toFixed(1)}" stroke="#f1f5f9"/>`);
         parts.push(`<text x="${PAD.l - 6}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="#64748b" font-family="var(--mono)">${(tv * 100).toFixed(0)}%</text>`);
       });
-      parts.push(`<path d="${buildPolylineSegments(s.position, sIdx, eIdx, xOf, yOf)}" fill="none" stroke="#0f766e" stroke-width="1.8"/>`);
+      const posSeries = Array.from({ length: N }, (_, idx) => activePosAt(idx));
+      parts.push(`<path d="${buildPolylineSegments(posSeries, sIdx, eIdx, xOf, yOf)}" fill="none" stroke="#0f766e" stroke-width="1.8"/>`);
     } else {
       const subs = s.sub_indicators || [];
       if (!subs.length) {
@@ -1042,12 +1260,12 @@ table.trades tbody tr.selected { background: #dbeafe; }
       if (mCross) { mCross.setAttribute("x1", x.toFixed(1)); mCross.setAttribute("x2", x.toFixed(1)); mCross.setAttribute("visibility", "visible"); }
       if (sCross) { sCross.setAttribute("x1", x.toFixed(1)); sCross.setAttribute("x2", x.toFixed(1)); sCross.setAttribute("visibility", "visible"); }
 
-      const dayTrades = s.trades.filter((t) => t.day_index === i);
+      const dayTrades = activeTrades().filter((t) => t.day_index === i);
       const lines = [
         `<strong>${BUNDLE.prices.dates[i]}</strong>`,
         `收盤 ${fmtNum(BUNDLE.prices.close[i])} (開 ${fmtNum(BUNDLE.prices.open[i])} / 高 ${fmtNum(BUNDLE.prices.high[i])} / 低 ${fmtNum(BUNDLE.prices.low[i])})`,
-        `策略淨值 ${fmtNum(s.equity[i], 0)} ｜ 持股 ${fmtPct(s.position[i], 1, false)}`,
-        `All-in 淨值 ${fmtNum(BUNDLE.baseline.equity[i], 0)}`,
+        `策略淨值 ${fmtNum(activeEquityAt(i), 0)} ｜ 持股 ${fmtPct(activePosAt(i), 1, false)}`,
+        `${esc(activeBaseline().label)} 淨值 ${activeBaselineEquityAt(i) == null ? "—" : fmtNum(activeBaselineEquityAt(i), 0)}`,
       ];
       s.overlay_lines.forEach((ol) => {
         if (!state.hiddenOverlays.has(ol.id) && ol.values[i] != null) {
@@ -1093,6 +1311,7 @@ table.trades tbody tr.selected { background: #dbeafe; }
 
   function renderAll() {
     renderBanner();
+    renderReplaySnapshot();
     renderTomorrow();
     renderKpis();
     renderLegend();
