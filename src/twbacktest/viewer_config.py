@@ -1,4 +1,4 @@
-"""Viewer 輸入契約：解析 viewer.toml 與 presets 資料夾內的獨立 Preset TOML。
+"""Viewer 輸入契約：解析 viewer.toml、presets 資料夾與選填 portfolio_state.toml。
 
 與大範圍掃參設定（examples/basic.toml）分離，專供定案單策略或多桶組合使用；
 不綁定任何私人儲存庫或固定目錄，所有路徑皆由外部 viewer.toml 或命令列覆蓋指定。
@@ -45,6 +45,7 @@ class ViewerConfig:
     title: str = "tw-backtest Viewer"
     config_dir: str = "."
     start_date: str | None = None
+    portfolio_state: str | None = None
 
 
 @dataclass(frozen=True)
@@ -64,11 +65,19 @@ class BucketSpec:
     entry: dict
     exit: dict = field(default_factory=lambda: {"type": "hold"})
     reentry: dict | None = None
+    leverage: float = 1.0
+    annual_drag: float = 0.0
+    symbol: str | None = None
+    fill_priority: int | None = None
+    guardrail_target: str | None = None
 
 
 @dataclass(frozen=True)
 class RebalanceSpec:
-    mode: str = "none"  # 目前支援 "none"（純獨立資金池）
+    mode: str = "none"  # "none" | "flow_only" | "funnel_guardrail"
+    core_cash_mode: str = "wait_entry"  # "wait_entry" | "buy_now"
+    guardrail_band: float = 0.10
+    check_schedule: str = "month_start"  # "month_start" | "payday" | "daily"
 
 
 @dataclass(frozen=True)
@@ -83,10 +92,53 @@ class PresetConfig:
     rebalance: RebalanceSpec = field(default_factory=RebalanceSpec)
 
 
+@dataclass(frozen=True)
+class BucketStateInput:
+    name: str
+    invested: float | None = None
+    units: float | None = None
+    cash: float = 0.0
+    avg_cost: float | None = None
+    unrealized_return: float | None = None
+    peak_close: float | None = None
+    exited_once: bool = False
+    armed: bool = False
+    trough_close: float | None = None
+
+
+@dataclass(frozen=True)
+class CashflowEvent:
+    date: str
+    amount: float
+    note: str = ""
+
+
+@dataclass(frozen=True)
+class RecurringCashflow:
+    amount: float
+    day_of_month: int = 1
+
+
+@dataclass(frozen=True)
+class PortfolioStateConfig:
+    as_of_date: str
+    mode: str  # "simple" | "buckets"
+    total_invested: float | None = None
+    total_cash: float | None = None
+    unrealized_return: float | None = None
+    buckets: tuple[BucketStateInput, ...] = ()
+    target_presets: tuple[str, ...] = ()
+    cashflows: tuple[CashflowEvent, ...] = ()
+    recurring_cashflow: RecurringCashflow | None = None
+    source_path: str | None = None
+
+
 ENTRY_TYPES = ("ma_below", "drawdown_below", "drawdown_rebound")
 EXIT_TYPES = ("hold", "trailing_stop", "right_shoulder_breakdown", "ma_above")
 FILL_MODES = ("touch", "close_next_open")
-REBALANCE_MODES = ("none",)
+REBALANCE_MODES = ("none", "flow_only", "funnel_guardrail")
+CORE_CASH_MODES = ("wait_entry", "buy_now")
+CHECK_SCHEDULES = ("month_start", "payday", "daily")
 
 
 def _check_viewer_costs(v: ViewerCosts) -> str | None:
@@ -108,12 +160,24 @@ def _resolve_path(base_dir: str, path_value: str) -> str:
     return os.path.normpath(os.path.join(base_dir, path_value))
 
 
+def _check_iso_date(val, field_name: str, where: str) -> str:
+    if not isinstance(val, str) or not val.strip():
+        raise ConfigError(f"{where}：{field_name} 必須為 YYYY-MM-DD 格式字串（目前 {val!r}）")
+    s = val.strip()
+    try:
+        date.fromisoformat(s)
+    except ValueError as exc:
+        raise ConfigError(f"{where}：{field_name} 格式錯誤（須為 YYYY-MM-DD）：{s!r}") from exc
+    return s
+
+
 def load_viewer_config(
     config_path: str,
     *,
     data_dir: str | None = None,
     presets_dir: str | None = None,
     output_html: str | None = None,
+    portfolio_state: str | None = None,
 ) -> ViewerConfig:
     """讀入 viewer.toml，並套用命令列路徑覆蓋。"""
     abs_cfg = os.path.abspath(config_path)
@@ -123,7 +187,7 @@ def load_viewer_config(
     if not isinstance(raw, dict):
         raise ConfigError("viewer 設定檔根節點必須是表")
 
-    known_top = {"title", "start_date", "data", "presets", "output", "account", "costs"}
+    known_top = {"title", "start_date", "portfolio_state", "data", "presets", "output", "account", "costs"}
     extra_top = set(raw) - known_top
     if extra_top:
         raise ConfigError(f"viewer 設定檔不認得的區段：{sorted(extra_top)}")
@@ -141,11 +205,16 @@ def load_viewer_config(
         if sd_clean.lower() == "auto":
             start_date_val = "auto"
         else:
-            try:
-                date.fromisoformat(sd_clean)
-            except ValueError as exc:
-                raise ConfigError(f"start_date 格式錯誤（須為 'auto' 或 YYYY-MM-DD）：{sd_clean!r}") from exc
-            start_date_val = sd_clean
+            start_date_val = _check_iso_date(sd_clean, "start_date", "viewer.toml")
+
+    ps_path: str | None = None
+    if portfolio_state is not None:
+        ps_path = os.path.abspath(portfolio_state)
+    elif "portfolio_state" in raw and raw["portfolio_state"] is not None:
+        raw_ps = raw["portfolio_state"]
+        if not isinstance(raw_ps, str) or not raw_ps.strip():
+            raise ConfigError("portfolio_state 必須是非空路徑字串")
+        ps_path = _resolve_path(base_dir, raw_ps.strip())
 
     d_raw = raw.get("data", {})
     if not isinstance(d_raw, dict):
@@ -202,6 +271,7 @@ def load_viewer_config(
         title=title.strip(),
         config_dir=base_dir,
         start_date=start_date_val,
+        portfolio_state=ps_path,
     )
 
 
@@ -380,6 +450,30 @@ def _validate_exit_rule(rule: dict, where: str) -> dict:
     return out
 
 
+def _parse_bucket_optional_attrs(b: dict, where: str) -> tuple[float, float, str | None, int | None, str | None]:
+    lev = _check_num(b.get("leverage", 1.0), "leverage", where)
+    if not 0.0 < lev <= 5.0:
+        raise ConfigError(f"{where}：leverage 必須介於 (0, 5]（目前 {lev!r}）")
+    drag = _check_num(b.get("annual_drag", 0.0), "annual_drag", where)
+    if not 0.0 <= drag < 0.5:
+        raise ConfigError(f"{where}：annual_drag 必須介於 [0, 0.5)（目前 {drag!r}）")
+    sym = b.get("symbol")
+    if sym is not None:
+        if not isinstance(sym, str) or not sym.strip():
+            raise ConfigError(f"{where}：symbol 必須是非空字串")
+        sym = sym.strip()
+    fp = b.get("fill_priority")
+    if fp is not None:
+        if isinstance(fp, bool) or not isinstance(fp, int):
+            raise ConfigError(f"{where}：fill_priority 必須是整數（目前 {fp!r}）")
+    gt = b.get("guardrail_target")
+    if gt is not None:
+        if not isinstance(gt, str) or not gt.strip():
+            raise ConfigError(f"{where}：guardrail_target 必須是非空桶名字串")
+        gt = gt.strip()
+    return lev, drag, sym, fp, gt
+
+
 def parse_preset(raw: dict, *, source_name: str) -> PresetConfig:
     """解析單一 Preset TOML 字典。"""
     if not isinstance(raw, dict):
@@ -441,7 +535,18 @@ def parse_preset(raw: dict, *, source_name: str) -> PresetConfig:
             if "reentry" in raw
             else None
         )
-        bucket = BucketSpec(name=meta.name, weight=1.0, entry=entry, exit=exit_rule, reentry=reentry)
+        lev, drag, sym, fp, _ = _parse_bucket_optional_attrs(raw, f"{source_name}")
+        bucket = BucketSpec(
+            name=meta.name,
+            weight=1.0,
+            entry=entry,
+            exit=exit_rule,
+            reentry=reentry,
+            leverage=lev,
+            annual_drag=drag,
+            symbol=sym,
+            fill_priority=fp,
+        )
         return PresetConfig(
             meta=meta,
             kind="state_machine",
@@ -455,13 +560,32 @@ def parse_preset(raw: dict, *, source_name: str) -> PresetConfig:
     b_raw = raw["buckets"]
     if not isinstance(b_raw, list) or not b_raw:
         raise ConfigError(f"Preset {source_name}：[[buckets]] 必須是非空清單")
-    buckets = []
+    allowed_b_keys = {
+        "name",
+        "weight",
+        "entry",
+        "exit",
+        "reentry",
+        "leverage",
+        "annual_drag",
+        "symbol",
+        "fill_priority",
+        "guardrail_target",
+    }
+    buckets: list[BucketSpec] = []
+    seen_bnames: set[str] = set()
     total_w = 0.0
     for idx, b in enumerate(b_raw):
         where = f"{source_name} [[buckets]][{idx}]"
         if not isinstance(b, dict):
             raise ConfigError(f"{where} 必須是表")
+        extra_b = set(b) - allowed_b_keys
+        if extra_b:
+            raise ConfigError(f"{where}：不認得的鍵 {sorted(extra_b)}")
         b_name = str(b.get("name") or f"桶 {idx + 1}").strip()
+        if b_name in seen_bnames:
+            raise ConfigError(f"{where}：重複的桶名 {b_name!r}")
+        seen_bnames.add(b_name)
         w = _check_num(b.get("weight"), "weight", where)
         if not 0.0 < w <= 1.0:
             raise ConfigError(f"{where}：weight 必須介於 (0, 1]（目前 {w!r}）")
@@ -471,17 +595,55 @@ def parse_preset(raw: dict, *, source_name: str) -> PresetConfig:
         entry = _validate_entry_rule(b["entry"], f"{where}.entry")
         exit_rule = _validate_exit_rule(b.get("exit", {"type": "hold"}), f"{where}.exit")
         reentry = _validate_entry_rule(b["reentry"], f"{where}.reentry") if "reentry" in b else None
-        buckets.append(BucketSpec(name=b_name, weight=w, entry=entry, exit=exit_rule, reentry=reentry))
+        lev, drag, sym, fp, gt = _parse_bucket_optional_attrs(b, where)
+        buckets.append(
+            BucketSpec(
+                name=b_name,
+                weight=w,
+                entry=entry,
+                exit=exit_rule,
+                reentry=reentry,
+                leverage=lev,
+                annual_drag=drag,
+                symbol=sym,
+                fill_priority=fp,
+                guardrail_target=gt,
+            )
+        )
     if abs(total_w - 1.0) > 1e-6:
         raise ConfigError(f"Preset {source_name}：所有 [[buckets]] 的 weight 總和必須為 1.0（目前 {total_w:.6f}）")
+    for b in buckets:
+        if b.guardrail_target is not None:
+            if b.guardrail_target not in seen_bnames:
+                raise ConfigError(
+                    f"Preset {source_name}：桶 {b.name!r} 的 guardrail_target={b.guardrail_target!r} 不存在於 [[buckets]]"
+                )
+            if b.guardrail_target == b.name:
+                raise ConfigError(f"Preset {source_name}：桶 {b.name!r} 的 guardrail_target 不可指向自己")
 
     reb_raw = raw.get("rebalance", {})
     if not isinstance(reb_raw, dict):
         raise ConfigError(f"Preset {source_name}：[rebalance] 必須是表")
+    extra_reb = set(reb_raw) - {"mode", "core_cash_mode", "guardrail_band", "check_schedule"}
+    if extra_reb:
+        raise ConfigError(f"Preset {source_name}：[rebalance] 不認得的鍵：{sorted(extra_reb)}")
     reb_mode = reb_raw.get("mode", "none")
     if reb_mode not in REBALANCE_MODES:
         raise ConfigError(
-            f"Preset {source_name}：[rebalance].mode 只能是 {' 或 '.join(REBALANCE_MODES)}（目前 {reb_mode!r}）"
+            f"Preset {source_name}：[rebalance].mode 只能是 {'、'.join(REBALANCE_MODES)}（目前 {reb_mode!r}）"
+        )
+    core_cash_mode = reb_raw.get("core_cash_mode", "wait_entry")
+    if core_cash_mode not in CORE_CASH_MODES:
+        raise ConfigError(
+            f"Preset {source_name}：[rebalance].core_cash_mode 只能是 {'、'.join(CORE_CASH_MODES)}（目前 {core_cash_mode!r}）"
+        )
+    guardrail_band = _check_num(reb_raw.get("guardrail_band", 0.10), "guardrail_band", f"{source_name} [rebalance]")
+    if not 0.0 < guardrail_band < 1.0:
+        raise ConfigError(f"Preset {source_name}：[rebalance].guardrail_band 須介於 (0, 1)（目前 {guardrail_band!r}）")
+    check_schedule = reb_raw.get("check_schedule", "month_start")
+    if check_schedule not in CHECK_SCHEDULES:
+        raise ConfigError(
+            f"Preset {source_name}：[rebalance].check_schedule 只能是 {'、'.join(CHECK_SCHEDULES)}（目前 {check_schedule!r}）"
         )
 
     return PresetConfig(
@@ -491,8 +653,215 @@ def parse_preset(raw: dict, *, source_name: str) -> PresetConfig:
         account=account,
         costs=costs,
         buckets=tuple(buckets),
-        rebalance=RebalanceSpec(mode=reb_mode),
+        rebalance=RebalanceSpec(
+            mode=reb_mode,
+            core_cash_mode=core_cash_mode,
+            guardrail_band=guardrail_band,
+            check_schedule=check_schedule,
+        ),
     )
+
+
+def parse_portfolio_state(raw: dict, *, source_path: str | None = None) -> PortfolioStateConfig:
+    """解析外部 portfolio_state.toml 字典（支援簡易總額模式與進階逐桶模式）。"""
+    where = source_path or "portfolio_state.toml"
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}：根節點必須是表")
+
+    known = {
+        "as_of_date",
+        "total_invested",
+        "total_cash",
+        "unrealized_return",
+        "buckets",
+        "target_presets",
+        "cashflows",
+        "recurring_cashflow",
+    }
+    extra = set(raw) - known
+    if extra:
+        raise ConfigError(f"{where}：不認得的鍵 {sorted(extra)}")
+
+    as_of = _check_iso_date(raw.get("as_of_date"), "as_of_date", where)
+
+    has_simple = ("total_invested" in raw) or ("total_cash" in raw)
+    has_buckets = "buckets" in raw
+    if has_simple and has_buckets:
+        raise ConfigError(f"{where}：不可同時指定簡易總額（total_invested/total_cash）與進階逐桶（[[buckets]]）")
+    if not has_simple and not has_buckets:
+        raise ConfigError(f"{where}：須提供簡易總額（total_invested 與 total_cash）或進階逐桶（[[buckets]]）")
+
+    target_presets: tuple[str, ...] = ()
+    if "target_presets" in raw and raw["target_presets"] is not None:
+        tp = raw["target_presets"]
+        if not isinstance(tp, list) or not all(isinstance(x, str) and x.strip() for x in tp):
+            raise ConfigError(f"{where}：target_presets 必須是非空字串清單")
+        target_presets = tuple(x.strip() for x in tp)
+
+    cashflows: list[CashflowEvent] = []
+    if "cashflows" in raw and raw["cashflows"] is not None:
+        cf_raw = raw["cashflows"]
+        if not isinstance(cf_raw, list):
+            raise ConfigError(f"{where}：[[cashflows]] 必須是清單")
+        for idx, cf in enumerate(cf_raw):
+            cf_where = f"{where} [[cashflows]][{idx}]"
+            if not isinstance(cf, dict):
+                raise ConfigError(f"{cf_where} 必須是表")
+            extra_cf = set(cf) - {"date", "amount", "note"}
+            if extra_cf:
+                raise ConfigError(f"{cf_where}：不認得的鍵 {sorted(extra_cf)}")
+            cf_date = _check_iso_date(cf.get("date"), "date", cf_where)
+            cf_amt = _check_num(cf.get("amount"), "amount", cf_where)
+            if cf_amt <= 0.0:
+                raise ConfigError(f"{cf_where}：amount 必須 > 0（目前 {cf_amt!r}）")
+            cf_note = str(cf.get("note") or "").strip()
+            cashflows.append(CashflowEvent(date=cf_date, amount=cf_amt, note=cf_note))
+        cashflows.sort(key=lambda x: x.date)
+
+    rec_cf: RecurringCashflow | None = None
+    if "recurring_cashflow" in raw and raw["recurring_cashflow"] is not None:
+        rc = raw["recurring_cashflow"]
+        rc_where = f"{where} [recurring_cashflow]"
+        if not isinstance(rc, dict):
+            raise ConfigError(f"{rc_where} 必須是表")
+        extra_rc = set(rc) - {"amount", "day_of_month"}
+        if extra_rc:
+            raise ConfigError(f"{rc_where}：不認得的鍵 {sorted(extra_rc)}")
+        rc_amt = _check_num(rc.get("amount"), "amount", rc_where)
+        if rc_amt <= 0.0:
+            raise ConfigError(f"{rc_where}：amount 必須 > 0（目前 {rc_amt!r}）")
+        dom = _check_pos_int(rc.get("day_of_month", 1), "day_of_month", rc_where, min_val=1)
+        if dom > 28:
+            raise ConfigError(f"{rc_where}：day_of_month 須介於 1 與 28 之間（目前 {dom!r}）")
+        rec_cf = RecurringCashflow(amount=rc_amt, day_of_month=dom)
+
+    if has_simple:
+        if "total_invested" not in raw or "total_cash" not in raw:
+            raise ConfigError(f"{where}：簡易總額模式須同時提供 total_invested 與 total_cash")
+        tot_inv = _check_num(raw["total_invested"], "total_invested", where)
+        tot_cash = _check_num(raw["total_cash"], "total_cash", where)
+        if tot_inv < 0.0 or tot_cash < 0.0:
+            raise ConfigError(f"{where}：total_invested 與 total_cash 不可為負數")
+        if tot_inv + tot_cash <= 0.0:
+            raise ConfigError(f"{where}：total_invested + total_cash 必須 > 0")
+        ur: float | None = None
+        if "unrealized_return" in raw and raw["unrealized_return"] is not None:
+            ur = _check_num(raw["unrealized_return"], "unrealized_return", where)
+            if ur <= -0.99:
+                raise ConfigError(f"{where}：unrealized_return 必須 > -0.99（目前 {ur!r}）")
+        return PortfolioStateConfig(
+            as_of_date=as_of,
+            mode="simple",
+            total_invested=tot_inv,
+            total_cash=tot_cash,
+            unrealized_return=ur,
+            target_presets=target_presets,
+            cashflows=tuple(cashflows),
+            recurring_cashflow=rec_cf,
+            source_path=source_path,
+        )
+
+    # advanced buckets mode
+    if "unrealized_return" in raw:
+        raise ConfigError(f"{where}：進階逐桶模式請在各 [[buckets]] 項目內設定 unrealized_return 或 avg_cost")
+    b_list = raw["buckets"]
+    if not isinstance(b_list, list) or not b_list:
+        raise ConfigError(f"{where}：[[buckets]] 必須是非空清單")
+    allowed_bs = {
+        "name",
+        "invested",
+        "units",
+        "cash",
+        "avg_cost",
+        "unrealized_return",
+        "peak_close",
+        "exited_once",
+        "armed",
+        "trough_close",
+    }
+    parsed_bs: list[BucketStateInput] = []
+    seen_names: set[str] = set()
+    for idx, item in enumerate(b_list):
+        bw = f"{where} [[buckets]][{idx}]"
+        if not isinstance(item, dict):
+            raise ConfigError(f"{bw} 必須是表")
+        extra_bs = set(item) - allowed_bs
+        if extra_bs:
+            raise ConfigError(f"{bw}：不認得的鍵 {sorted(extra_bs)}")
+        bname = item.get("name")
+        if not isinstance(bname, str) or not bname.strip():
+            raise ConfigError(f"{bw}：name 必須是非空字串")
+        bname = bname.strip()
+        if bname in seen_names:
+            raise ConfigError(f"{bw}：重複的桶名 {bname!r}")
+        seen_names.add(bname)
+        has_inv = "invested" in item and item["invested"] is not None
+        has_units = "units" in item and item["units"] is not None
+        if has_inv and has_units:
+            raise ConfigError(f"{bw}：invested 與 units 不可同時指定")
+        inv_v = _check_num(item["invested"], "invested", bw) if has_inv else None
+        units_v = _check_num(item["units"], "units", bw) if has_units else None
+        if inv_v is not None and inv_v < 0.0:
+            raise ConfigError(f"{bw}：invested 不可為負數")
+        if units_v is not None and units_v < 0.0:
+            raise ConfigError(f"{bw}：units 不可為負數")
+        cash_v = _check_num(item.get("cash", 0.0), "cash", bw)
+        if cash_v < 0.0:
+            raise ConfigError(f"{bw}：cash 不可為負數")
+        has_ac = "avg_cost" in item and item["avg_cost"] is not None
+        has_ur = "unrealized_return" in item and item["unrealized_return"] is not None
+        if has_ac and has_ur:
+            raise ConfigError(f"{bw}：avg_cost 與 unrealized_return 不可同時指定")
+        ac_v = _check_num(item["avg_cost"], "avg_cost", bw) if has_ac else None
+        if ac_v is not None and ac_v <= 0.0:
+            raise ConfigError(f"{bw}：avg_cost 必須 > 0")
+        ur_v = _check_num(item["unrealized_return"], "unrealized_return", bw) if has_ur else None
+        if ur_v is not None and ur_v <= -0.99:
+            raise ConfigError(f"{bw}：unrealized_return 必須 > -0.99")
+        pk_v = _check_num(item["peak_close"], "peak_close", bw) if ("peak_close" in item and item["peak_close"] is not None) else None
+        if pk_v is not None and pk_v <= 0.0:
+            raise ConfigError(f"{bw}：peak_close 必須 > 0")
+        exited_once = item.get("exited_once", False)
+        if not isinstance(exited_once, bool):
+            raise ConfigError(f"{bw}：exited_once 必須是布林值")
+        armed = item.get("armed", False)
+        if not isinstance(armed, bool):
+            raise ConfigError(f"{bw}：armed 必須是布林值")
+        tc_v = _check_num(item["trough_close"], "trough_close", bw) if ("trough_close" in item and item["trough_close"] is not None) else None
+        if tc_v is not None and tc_v <= 0.0:
+            raise ConfigError(f"{bw}：trough_close 必須 > 0")
+        parsed_bs.append(
+            BucketStateInput(
+                name=bname,
+                invested=inv_v,
+                units=units_v,
+                cash=cash_v,
+                avg_cost=ac_v,
+                unrealized_return=ur_v,
+                peak_close=pk_v,
+                exited_once=exited_once,
+                armed=armed,
+                trough_close=tc_v,
+            )
+        )
+
+    return PortfolioStateConfig(
+        as_of_date=as_of,
+        mode="buckets",
+        buckets=tuple(parsed_bs),
+        target_presets=target_presets,
+        cashflows=tuple(cashflows),
+        recurring_cashflow=rec_cf,
+        source_path=source_path,
+    )
+
+
+def load_portfolio_state(path: str) -> PortfolioStateConfig:
+    """讀入並驗證 portfolio_state.toml。"""
+    abs_path = os.path.abspath(path)
+    with open(abs_path, "rb") as f:
+        raw = tomllib.load(f)
+    return parse_portfolio_state(raw, source_path=abs_path)
 
 
 def load_presets_dir(presets_dir: str) -> list[PresetConfig]:

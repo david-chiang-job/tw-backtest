@@ -1,0 +1,49 @@
+# 範例投資組合現況檔（純合成示意數據，不含任何真實資產）
+# 使用方式：
+#   twbacktest viewer --config examples/viewer/viewer.toml --portfolio-state examples/viewer/portfolio_state.toml
+
+as_of_date = "2024-06-14"
+
+# --- 模式 1：簡易總額模式（依 Preset 各桶 fill_priority 自動歸桶）---
+total_invested = 400000
+total_cash = 600000
+# 選填：既有持股於基準日之未實現報酬（未填時預設 0.0 並於介面標註）
+unrealized_return = -0.02
+
+# 選填：僅套用於指定 Preset ID（省略時套用於所有相容 Preset）
+# target_presets = ["sample_leveraged_funnel"]
+
+# 選填：基準日之後的固定月投排程
+[recurring_cashflow]
+amount = 20000
+day_of_month = 5
+
+# 選填：基準日之後的單筆新資金注入明細
+[[cashflows]]
+date = "2024-09-10"
+amount = 50000
+note = "示意獎金注入"
+
+# --- 模式 2：進階逐桶模式（與簡易總額模式二選一）---
+# [[buckets]]
+# name = "波段小桶"
+# invested = 250000
+# cash = 0
+# avg_cost = 10500.0
+# peak_close = 10800.0
+#
+# [[buckets]]
+# name = "減碼機動層"
+# invested = 150000
+# cash = 100000
+# unrealized_return = -0.02
+#
+# [[buckets]]
+# name = "核心 1x"
+# invested = 0
+# cash = 250000
+#
+# [[buckets]]
+# name = "核心 2x"
+# invested = 0
+# cash = 250000
