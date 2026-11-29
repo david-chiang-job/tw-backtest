@@ -105,6 +105,10 @@ class ReportHtmlTemplateTest(unittest.TestCase):
         self.assertNotIn("</script><script>alert(1)", out)
         self.assertIn("--bg: #f8fafc;", out)
         self.assertIn("tw-backtest 通用研究報告離線預覽模板", out)
+        # 驗證版面順序：重點結論 -> 互動走勢圖 -> 靜態圖 -> 詳細數據附錄（置底）
+        self.assertLess(out.index('id="calloutSlot"'), out.index('id="chartsSlot"'))
+        self.assertLess(out.index('id="chartsSlot"'), out.index('id="svgsSlot"'))
+        self.assertLess(out.index('id="svgsSlot"'), out.index('id="tablesSlot"'))
 
     def test_csv_svg_loading_and_cli_roundtrip(self):
         with tempfile.TemporaryDirectory() as td:

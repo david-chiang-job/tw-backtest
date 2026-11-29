@@ -260,6 +260,82 @@ tbody tr.row-warn { background: #fffbeb; }
   border: 1px solid var(--border);
   border-radius: 8px;
 }
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+.kpi-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.kpi-label {
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 2px;
+}
+.kpi-value {
+  font-size: 19px;
+  font-weight: 700;
+  font-family: var(--mono);
+  color: var(--text);
+  line-height: 1.25;
+}
+.kpi-value.tone-green { color: #15803d; }
+.kpi-value.tone-blue { color: #1d4ed8; }
+.kpi-value.tone-amber { color: #b45309; }
+.kpi-value.tone-red { color: #b91c1c; }
+.kpi-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+details.data-appendix {
+  padding: 0;
+}
+details.data-appendix > summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 13px 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  user-select: none;
+}
+details.data-appendix > summary::-webkit-details-marker { display: none; }
+details.data-appendix > summary:hover { background: #f8fafc; border-radius: 10px; }
+details.data-appendix[open] > summary {
+  border-bottom: 1px solid var(--border);
+  border-radius: 10px 10px 0 0;
+}
+.appendix-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14.5px;
+  font-weight: 700;
+}
+.appendix-arrow {
+  display: inline-block;
+  font-size: 11px;
+  color: var(--muted);
+  transition: transform 0.15s;
+}
+details.data-appendix[open] .appendix-arrow { transform: rotate(90deg); }
+.appendix-body { padding: 14px 16px; }
+.chart-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
 .footer {
   text-align: center;
   font-size: 12px;
@@ -278,9 +354,9 @@ tbody tr.row-warn { background: #fffbeb; }
 </header>
 <main class="container" id="mainContainer">
   <section id="calloutSlot"></section>
-  <section id="tablesSlot"></section>
   <section id="chartsSlot"></section>
   <section id="svgsSlot"></section>
+  <section id="tablesSlot"></section>
   <footer class="footer">tw-backtest 通用研究報告離線預覽模板（零外部請求）</footer>
 </main>
 <script>
@@ -312,11 +388,24 @@ function renderHeader() {
 function renderCallout() {
   const c = REPORT.callout;
   const slot = document.getElementById("calloutSlot");
-  if (!c || (!c.title && !c.body)) { slot.style.display = "none"; return; }
+  const kpis = (c && Array.isArray(c.kpis)) ? c.kpis : [];
+  if (!c || (!c.title && !c.body && !kpis.length)) { slot.style.display = "none"; return; }
   const tone = c.tone || "info";
+  let kpiHtml = "";
+  if (kpis.length) {
+    kpiHtml = `<div class="kpi-grid">` + kpis.map(k => {
+      const kTone = k.tone ? ` tone-${esc(k.tone)}` : "";
+      return `<div class="kpi-card">
+        <div class="kpi-label">${esc(k.label || "")}</div>
+        <div class="kpi-value${kTone}">${esc(k.value || "")}</div>
+        ${k.sub ? `<div class="kpi-sub">${esc(k.sub)}</div>` : ""}
+      </div>`;
+    }).join("") + `</div>`;
+  }
   slot.innerHTML = `<div class="callout tone-${esc(tone)}">
     ${c.title ? `<div class="callout-title">${esc(c.title)}</div>` : ""}
-    <div>${esc(c.body || "")}</div>
+    ${c.body ? `<div>${esc(c.body)}</div>` : ""}
+    ${kpiHtml}
   </div>`;
 }
 
@@ -328,16 +417,24 @@ function renderTables() {
   let activeIdx = 0;
   let sortState = { col: -1, asc: true };
 
-  slot.innerHTML = `<div class="card">
-    <div class="section-head">
-      <div>
-        <h2 id="tblTitle"></h2>
-        <div class="section-sub" id="tblSub"></div>
+  const totalRows = tables.reduce((acc, t) => acc + ((t.rows || []).length), 0);
+  const openAttr = REPORT.tables_collapsed === false ? " open" : "";
+  slot.innerHTML = `<details class="card data-appendix" id="tablesAppendix"${openAttr}>
+    <summary>
+      <span class="appendix-title"><span class="appendix-arrow">▶</span>詳細數據對照表（附錄，點擊展開查閱）</span>
+      <span class="badge badge-gray">${tables.length} 張表 · 共 ${totalRows} 列</span>
+    </summary>
+    <div class="appendix-body">
+      <div class="section-head">
+        <div>
+          <h2 id="tblTitle"></h2>
+          <div class="section-sub" id="tblSub"></div>
+        </div>
+        <div class="btn-group" id="tblTabs"></div>
       </div>
-      <div class="btn-group" id="tblTabs"></div>
+      <div class="table-wrap" id="tblWrap"></div>
     </div>
-    <div class="table-wrap" id="tblWrap"></div>
-  </div>`;
+  </details>`;
 
   const tabsEl = document.getElementById("tblTabs");
   function buildTabs() {
@@ -420,30 +517,56 @@ function renderCharts() {
   const charts = (REPORT.charts || []).filter(c => c.type === "timeseries");
   const slot = document.getElementById("chartsSlot");
   if (!charts.length) { slot.style.display = "none"; return; }
-  slot.innerHTML = "";
 
-  charts.forEach((chart, cIdx) => {
-    const card = document.createElement("div");
-    card.className = "card";
+  let activeChartIdx = 0;
+  const activeSets = charts.map(c => new Set((c.series || []).filter(s => s.visible !== false).map(s => s.id)));
+
+  slot.innerHTML = `<div class="card">
+    <div class="section-head">
+      <div>
+        <h2 id="tsTitle"></h2>
+        <div class="section-sub" id="tsSub"></div>
+      </div>
+      <div class="btn-group" id="tsTabs"></div>
+    </div>
+    <div class="chart-toolbar">
+      <div class="series-controls" id="tsCtrl"></div>
+    </div>
+    <div class="chart-wrap" id="tsWrap">
+      <div class="tooltip" id="tsTt"></div>
+    </div>
+  </div>`;
+
+  const tabsEl = document.getElementById("tsTabs");
+  function buildTabs() {
+    tabsEl.innerHTML = "";
+    if (charts.length <= 1) { tabsEl.style.display = "none"; return; }
+    tabsEl.style.display = "inline-flex";
+    charts.forEach((c, idx) => {
+      const btn = document.createElement("button");
+      btn.textContent = c.tab_label || c.title || `走勢 ${idx + 1}`;
+      if (idx === activeChartIdx) btn.className = "active";
+      btn.onclick = () => {
+        activeChartIdx = idx;
+        buildTabs();
+        renderActiveChart();
+      };
+      tabsEl.appendChild(btn);
+    });
+  }
+
+  function renderActiveChart() {
+    const chart = charts[activeChartIdx];
     const seriesMeta = chart.series || [];
-    const activeSet = new Set(seriesMeta.filter(s => s.visible !== false).map(s => s.id));
+    const activeSet = activeSets[activeChartIdx];
     const panels = chart.panels || [];
     const dates = chart.dates || [];
 
-    card.innerHTML = `
-      <div class="section-head">
-        <div>
-          <h2>${esc(chart.title || "互動走勢圖")}</h2>
-          ${chart.subtitle ? `<div class="section-sub">${esc(chart.subtitle)}</div>` : ""}
-        </div>
-        <div class="series-controls" id="ctrl_${cIdx}"></div>
-      </div>
-      <div class="chart-wrap" id="wrap_${cIdx}">
-        <div class="tooltip" id="tt_${cIdx}"></div>
-      </div>`;
-    slot.appendChild(card);
+    document.getElementById("tsTitle").textContent = chart.title || "互動走勢圖";
+    document.getElementById("tsSub").textContent = chart.subtitle || "";
 
-    const ctrlEl = card.querySelector(`#ctrl_${cIdx}`);
+    const ctrlEl = document.getElementById("tsCtrl");
+    ctrlEl.innerHTML = "";
     seriesMeta.forEach(s => {
       const lbl = document.createElement("label");
       lbl.className = "series-chk";
@@ -462,8 +585,8 @@ function renderCharts() {
     });
 
     function drawTimeseries() {
-      const wrap = card.querySelector(`#wrap_${cIdx}`);
-      const tt = card.querySelector(`#tt_${cIdx}`);
+      const wrap = document.getElementById("tsWrap");
+      const tt = document.getElementById("tsTt");
       const n = dates.length;
       if (n < 2 || !panels.length) return;
 
@@ -480,7 +603,6 @@ function renderCharts() {
 
       let svg = `<svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}" xmlns="http://www.w3.org/2000/svg">`;
 
-      // Year ticks
       const seenYears = new Set();
       const yearMarks = [];
       for (let i = 0; i < n; i++) {
@@ -526,7 +648,6 @@ function renderCharts() {
           svg += `<text x="${px0 + 8}" y="${y0 + 16}" font-size="12" font-weight="700" fill="#334155">${esc(p.title)}</text>`;
         }
 
-        // Y grid ticks
         const nTicks = 4;
         for (let k = 0; k <= nTicks; k++) {
           const frac = k / nTicks;
@@ -539,7 +660,6 @@ function renderCharts() {
           svg += `<text x="${px0 - 8}" y="${(yy + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="#64748b">${esc(lblV + unit)}</text>`;
         }
 
-        // Vertical year gridlines
         yearMarks.forEach((ym, idx) => {
           if (idx % stepYr !== 0) return;
           const xx = px0 + (ym.i / (n - 1)) * pw;
@@ -549,7 +669,6 @@ function renderCharts() {
           }
         });
 
-        // Vertical event markers
         for (const evDate of (p.markers || [])) {
           const mIdx = dates.findIndex(d => d >= evDate);
           if (mIdx >= 0) {
@@ -558,7 +677,6 @@ function renderCharts() {
           }
         }
 
-        // Polylines (hollow fill="none")
         for (const s of seriesMeta) {
           if (!activeSet.has(s.id)) continue;
           const arr = dataMap[s.id] || [];
@@ -578,17 +696,16 @@ function renderCharts() {
         }
       });
 
-      // Crosshair overlay line
-      svg += `<line id="xhair_${cIdx}" x1="0" y1="18" x2="0" y2="${H - 24}" stroke="#0f172a" stroke-opacity="0.35" stroke-dasharray="3,3" style="display:none"/>`;
-      svg += `<rect id="hit_${cIdx}" x="${px0}" y="18" width="${pw}" height="${H - 42}" fill="transparent" style="cursor:crosshair"/>`;
+      svg += `<line id="xhair_ts" x1="0" y1="18" x2="0" y2="${H - 24}" stroke="#0f172a" stroke-opacity="0.35" stroke-dasharray="3,3" style="display:none"/>`;
+      svg += `<rect id="hit_ts" x="${px0}" y="18" width="${pw}" height="${H - 42}" fill="transparent" style="cursor:crosshair"/>`;
       svg += "</svg>";
 
       const oldSvg = wrap.querySelector("svg");
       if (oldSvg) oldSvg.remove();
       wrap.insertAdjacentHTML("afterbegin", svg);
 
-      const hit = wrap.querySelector(`#hit_${cIdx}`);
-      const xh = wrap.querySelector(`#xhair_${cIdx}`);
+      const hit = wrap.querySelector("#hit_ts");
+      const xh = wrap.querySelector("#xhair_ts");
       hit.addEventListener("mousemove", e => {
         const rect = hit.getBoundingClientRect();
         const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
@@ -626,7 +743,10 @@ function renderCharts() {
     }
 
     drawTimeseries();
-  });
+  }
+
+  buildTabs();
+  renderActiveChart();
 }
 
 function renderSvgs() {
@@ -796,6 +916,7 @@ def _materialize_spec(spec: dict[str, Any], base_dir: str | None = None) -> dict
         "schema_version": SCHEMA_VERSION,
         "header": dict(spec["header"]),
         "callout": dict(spec["callout"]) if isinstance(spec.get("callout"), dict) else None,
+        "tables_collapsed": bool(spec.get("tables_collapsed", True)),
         "tables": [],
         "charts": [],
     }
@@ -843,6 +964,7 @@ def _materialize_spec(spec: dict[str, Any], base_dir: str | None = None) -> dict
             out["charts"].append({
                 "type": "timeseries",
                 "title": ch.get("title", ""),
+                "tab_label": ch.get("tab_label", ch.get("title", "")),
                 "subtitle": ch.get("subtitle", ""),
                 "dates": list(ch["dates"]),
                 "series": series,
