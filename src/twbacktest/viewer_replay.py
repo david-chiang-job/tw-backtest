@@ -1108,3 +1108,63 @@ def simulate_preset_replay(
         metrics=metrics,
         rebalance_stats=extra["rebalance_stats"],
     )
+
+
+def simulate_preset_full(
+    preset: PresetConfig,
+    market,
+    default_account: Account,
+    default_costs: ViewerCosts,
+    *,
+    start_idx: int = 0,
+):
+    """全期模擬派發：含槓桿或導流再平衡時走逐日同步引擎，其餘沿用核心並補齊明日預估金額。"""
+    from .viewer_engine import simulate_preset
+
+    acc = preset.account or default_account
+    cst = preset.costs or default_costs
+    if preset.kind != "tiers":
+        needs_lockstep = (
+            preset.rebalance.mode != "none"
+            or preset.rebalance.core_cash_mode != "wait_entry"
+            or any(abs(b.leverage - 1.0) > 1e-12 or abs(b.annual_drag) > 1e-12 for b in preset.buckets)
+        )
+        if needs_lockstep:
+            sim_res, _ = run_buckets_lockstep(preset, market, acc, cst, start_idx=start_idx)
+            return sim_res
+
+    res = simulate_preset(preset, market, default_account, default_costs, start_idx=start_idx)
+    if preset.kind != "tiers" and res.tomorrow_signals and "buckets" in res.tomorrow_signals:
+        final_nav = float(res.equity[-1])
+        last_close = float(market.close[-1])
+        tm_buckets = res.tomorrow_signals["buckets"]
+        if len(tm_buckets) == len(preset.buckets):
+            enriched = []
+            tot_cash = 0.0
+            for b, tb in zip(preset.buckets, tm_buckets):
+                if len(preset.buckets) == 1:
+                    end_mv = final_nav * float(res.position[-1])
+                    end_cash = max(0.0, final_nav - end_mv)
+                else:
+                    est_b_eq = final_nav * float(b.weight)
+                    end_mv = est_b_eq if tb.get("state") == "holding" else 0.0
+                    end_cash = max(0.0, est_b_eq - end_mv)
+                tot_cash += end_cash
+                end_units = (end_mv / last_close) if last_close > 0.0 else 0.0
+                enriched.append(
+                    enrich_tomorrow_bucket(
+                        tb,
+                        b,
+                        cash=end_cash,
+                        units=end_units,
+                        last_close_px=last_close,
+                        total_nav=final_nav,
+                        buy_fee=float(cst.buy_fee),
+                    )
+                )
+            res.tomorrow_signals["buckets"] = enriched
+            res.tomorrow_signals.setdefault("effective_leverage", round(float(res.position[-1]), 4))
+            res.tomorrow_signals.setdefault("total_nav", round(final_nav, 2))
+            res.tomorrow_signals.setdefault("total_cash", round(tot_cash, 2))
+            res.tomorrow_signals.setdefault("total_market_value", round(max(0.0, final_nav - tot_cash), 2))
+    return res

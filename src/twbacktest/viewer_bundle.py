@@ -16,8 +16,8 @@ import numpy as np
 
 from .data import Market
 from .viewer_config import PortfolioStateConfig, PresetConfig, ViewerConfig
-from .viewer_engine import _compute_metrics, preset_warmup_days, run_baseline_series, simulate_preset
-from .viewer_replay import align_as_of_date, simulate_preset_replay
+from .viewer_engine import _compute_metrics, preset_warmup_days, run_baseline_series
+from .viewer_replay import align_as_of_date, simulate_preset_full, simulate_preset_replay
 
 SCHEMA_VERSION = 1
 PACKAGE = "tw-backtest"
@@ -78,7 +78,7 @@ def build_viewer_bundle(
 
     strategies_out = []
     for preset in presets:
-        res = simulate_preset(preset, market, viewer_config.account, viewer_config.costs, start_idx=start_idx)
+        res = simulate_preset_full(preset, market, viewer_config.account, viewer_config.costs, start_idx=start_idx)
         eff_acc = preset.account or viewer_config.account
         eff_costs = preset.costs or viewer_config.costs
         if eff_acc == viewer_config.account and eff_costs == viewer_config.costs:
