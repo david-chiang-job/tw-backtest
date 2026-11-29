@@ -24,6 +24,9 @@ from .grid import expand
 from .kernel import Accounts
 from .runner import run_strategies
 from .scoring import RANK_BY, WindowMetrics, rank, summarize
+from .viewer_bundle import build_viewer_bundle, write_viewer_bundle
+from .viewer_config import load_presets_dir, load_viewer_config
+from .viewer_html import write_viewer_html
 
 WINDOW_HEAD = ["strategy", "kind", "start", "end", "cycle"]
 METRIC_NAMES = [f.name for f in fields(WindowMetrics)]
@@ -220,6 +223,36 @@ def cmd_score(a):
             out.close()
 
 
+def cmd_viewer(a):
+    vcfg = load_viewer_config(
+        a.config,
+        data_dir=a.data_dir,
+        presets_dir=a.presets_dir,
+        output_html=a.output,
+    )
+    presets = load_presets_dir(vcfg.presets_dir)
+    price_path = os.path.join(vcfg.data.dir, vcfg.data.price_index)
+    tr_path = os.path.join(vcfg.data.dir, vcfg.data.total_return)
+    vol_path = None
+    if vcfg.data.volume:
+        cand = os.path.join(vcfg.data.dir, vcfg.data.volume)
+        if os.path.isfile(cand):
+            vol_path = cand
+        else:
+            raise OSError(f"找不到設定的成交量檔案：{cand}")
+    else:
+        default_vol = os.path.join(vcfg.data.dir, synthetic.VOLUME_FILE)
+        if os.path.isfile(default_vol):
+            vol_path = default_vol
+
+    market = load_market(price_path, tr_path, volume=vol_path)
+    bundle = build_viewer_bundle(vcfg, presets, market)
+    out_html = write_viewer_html(bundle, vcfg.output_html)
+    if a.bundle_out:
+        write_viewer_bundle(bundle, a.bundle_out)
+    print(f"策略 {len(presets)} 套，交易日 {len(market.dates)} 天，已產出 {out_html}")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="twbacktest")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -233,6 +266,13 @@ def main(argv=None):
     s.add_argument("--by", default=RANK_BY)
     s.add_argument("--out")
     s.set_defaults(fn=cmd_score)
+    v = sub.add_parser("viewer", help="建置靜態單檔 HTML 訊號檢視與明日觸發工具")
+    v.add_argument("--config", required=True, help="viewer.toml 設定檔路徑")
+    v.add_argument("--data-dir", help="覆蓋設定檔的 [data].dir（行情資料夾）")
+    v.add_argument("--presets-dir", help="覆蓋設定檔的 [presets].dir（策略資料夾）")
+    v.add_argument("--output", help="覆蓋設定檔的 [output].html（輸出 HTML 路徑）")
+    v.add_argument("--bundle-out", help="選填：另存 ViewerBundle JSON 供除錯或外部整合")
+    v.set_defaults(fn=cmd_viewer)
     a = ap.parse_args(argv)
     try:
         a.fn(a)
