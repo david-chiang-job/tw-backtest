@@ -16,7 +16,7 @@ import numpy as np
 
 from .data import Market
 from .viewer_config import PresetConfig, ViewerConfig
-from .viewer_engine import _compute_metrics, run_baseline_series, simulate_preset
+from .viewer_engine import _compute_metrics, preset_warmup_days, run_baseline_series, simulate_preset
 
 SCHEMA_VERSION = 1
 PACKAGE = "tw-backtest"
@@ -42,21 +42,38 @@ def build_viewer_bundle(
 ) -> dict:
     """執行所有 Preset 並組裝標準 ViewerBundle JSON 字典。"""
     ts = generated_at or datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    start_idx = 0
+    if viewer_config.start_date == "auto":
+        warmup = max((preset_warmup_days(p) for p in presets), default=0)
+        start_idx = min(warmup, len(market.dates) - 1)
+    elif viewer_config.start_date:
+        dates_str = [str(d) for d in market.dates]
+        found = None
+        for idx_d, ds in enumerate(dates_str):
+            if ds >= viewer_config.start_date:
+                found = idx_d
+                break
+        if found is None:
+            raise ValueError(
+                f"start_date ({viewer_config.start_date}) 晚於資料最後交易日 ({dates_str[-1]})"
+            )
+        start_idx = found
+    view_dates = market.dates[start_idx:]
     baseline_eq, baseline_metrics = run_baseline_series(
-        market, viewer_config.account, viewer_config.costs
+        market, viewer_config.account, viewer_config.costs, start_idx=start_idx
     )
 
     strategies_out = []
     for preset in presets:
-        res = simulate_preset(preset, market, viewer_config.account, viewer_config.costs)
+        res = simulate_preset(preset, market, viewer_config.account, viewer_config.costs, start_idx=start_idx)
         eff_acc = preset.account or viewer_config.account
         eff_costs = preset.costs or viewer_config.costs
         if eff_acc == viewer_config.account and eff_costs == viewer_config.costs:
             b_eq = baseline_eq
         else:
-            b_eq, _ = run_baseline_series(market, eff_acc, eff_costs)
+            b_eq, _ = run_baseline_series(market, eff_acc, eff_costs, start_idx=start_idx)
 
-        metrics = _compute_metrics(market.dates, res.equity, b_eq, res.position, res.trades, eff_acc.cash)
+        metrics = _compute_metrics(view_dates, res.equity, b_eq, res.position, res.trades, eff_acc.cash)
         strategies_out.append({
             "id": preset.meta.id,
             "name": preset.meta.name,
@@ -85,20 +102,20 @@ def build_viewer_bundle(
         "meta": {
             "generated_at": ts,
             "framework_version": _framework_version(),
-            "start_date": str(market.dates[0]),
-            "end_date": str(market.dates[-1]),
-            "trading_days": int(len(market.dates)),
+            "start_date": str(view_dates[0]),
+            "end_date": str(view_dates[-1]),
+            "trading_days": int(len(view_dates)),
             "sources": sources,
             "account": asdict(viewer_config.account),
             "costs": asdict(viewer_config.costs),
         },
         "prices": {
-            "dates": [str(d) for d in market.dates],
-            "open": _round_list(market.open, 2),
-            "high": _round_list(market.high, 2),
-            "low": _round_list(market.low, 2),
-            "close": _round_list(market.close, 2),
-            "turnover": _round_list(market.turnover, 2) if market.turnover is not None else None,
+            "dates": [str(d) for d in view_dates],
+            "open": _round_list(market.open[start_idx:], 2),
+            "high": _round_list(market.high[start_idx:], 2),
+            "low": _round_list(market.low[start_idx:], 2),
+            "close": _round_list(market.close[start_idx:], 2),
+            "turnover": _round_list(market.turnover[start_idx:], 2) if market.turnover is not None else None,
         },
         "baseline": {
             "equity": _round_list(baseline_eq, 2),
