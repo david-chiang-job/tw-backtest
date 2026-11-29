@@ -1,0 +1,22 @@
+# 範例 Preset 2：單桶狀態機（右側反彈進場 ＋ 移動停利含保本防線，示意參數）
+[meta]
+id = "sample_swing_rebound"
+name = "右側反彈 × 移動停利（示意）"
+group = "單桶狀態機"
+description = "近 50 日高點回落 10% 進入警戒、反彈 3% 觸價進場；獲利達 12% 啟動 6% 移動停利（含保本防線）。"
+status = "active"
+order = 20
+
+[entry]
+type = "drawdown_rebound"
+lookback = 50
+drawdown = -0.10
+rebound = 0.03
+fill = "touch"
+
+[exit]
+type = "trailing_stop"
+activate_gain = 0.12
+pullback = 0.06
+min_profit = 0.02
+fill = "touch"

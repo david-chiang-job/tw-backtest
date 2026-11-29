@@ -1,0 +1,71 @@
+# 範例 Preset 3：多桶組合（50% 長抱核心 / 25% 破線減碼層 / 25% 波段桶，示意參數）
+[meta]
+id = "sample_multi_bucket"
+name = "三桶分工組合範例（50/25/25 示意）"
+group = "多桶組合"
+description = "示範多桶獨立資金池配置：核心底倉長抱、減碼層採收盤破線確認並以反彈接回、波段桶採移動停利。"
+status = "active"
+order = 30
+
+[rebalance]
+mode = "none"
+
+[[buckets]]
+name = "核心底倉"
+weight = 0.50
+
+[buckets.entry]
+type = "ma_below"
+days = 240
+threshold = -0.12
+fill = "touch"
+
+[buckets.exit]
+type = "hold"
+
+[[buckets]]
+name = "減碼機動層"
+weight = 0.25
+
+[buckets.entry]
+type = "ma_below"
+days = 240
+threshold = -0.12
+fill = "touch"
+
+[buckets.reentry]
+type = "drawdown_rebound"
+lookback = 45
+drawdown = -0.09
+rebound = 0.025
+fill = "touch"
+
+[buckets.exit]
+type = "right_shoulder_breakdown"
+ma_days = 50
+lookback_peak = 60
+min_drawdown_from_peak = -0.05
+vol_window = 20
+vol_ratio_min = 1.30
+drop_sigma_window = 60
+drop_sigma_min = 1.50
+min_profit = 0.05
+fill = "close_next_open"
+
+[[buckets]]
+name = "波段小桶"
+weight = 0.25
+
+[buckets.entry]
+type = "drawdown_rebound"
+lookback = 45
+drawdown = -0.09
+rebound = 0.025
+fill = "touch"
+
+[buckets.exit]
+type = "trailing_stop"
+activate_gain = 0.10
+pullback = 0.05
+min_profit = 0.01
+fill = "touch"

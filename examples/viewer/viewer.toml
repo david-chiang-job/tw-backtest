@@ -1,0 +1,27 @@
+# 範例 Viewer 設定檔（僅供合成行情示意，不含真實行情或個人參數）。
+# 先產生合成行情：py -m twbacktest.synthetic --out examples/data --with-volume
+# 再建置單檔 HTML：twbacktest viewer --config examples/viewer/viewer.toml
+
+title = "tw-backtest 訊號檢視範例（合成行情）"
+
+[data]
+dir = "../data"
+price_index = "taiex.csv"
+total_return = "taiex-total-return.csv"
+volume = "taiex-volume.csv"
+
+[presets]
+dir = "presets"
+
+[output]
+html = "../out/viewer.html"
+
+[account]
+cash = 1_000_000
+cash_rate = 0.015
+
+[costs]
+buy_fee = 0.00049875
+sell_fee = 0.00049875
+sell_tax = 0.001
+slippage = 0.0
