@@ -343,3 +343,35 @@ class ViewerPortfolioStateAndLeverageTest(unittest.TestCase):
             self.assertIn("portfolio_state", bundle["meta"])
             replayed = [s for s in bundle["strategies"] if s.get("replay") is not None]
             self.assertGreaterEqual(len(replayed), 2)
+
+
+def test_matched_exposure_baseline_for_leveraged_preset():
+    """含槓桿桶 Preset 應自動以同曝險 All-in（而非純 1× All-in）計算基準與超額報酬。"""
+    import tomllib
+    from dataclasses import replace
+    from pathlib import Path
+    from twbacktest.viewer_bundle import build_viewer_bundle
+    from twbacktest.viewer_config import load_viewer_config, parse_preset
+    from twbacktest.viewer_replay import run_matched_baseline_series
+
+    market = _make_market(days=420)
+    vc = replace(
+        load_viewer_config("examples/viewer/viewer.toml"),
+        account=Account(cash=1_000_000.0, cash_rate=0.015),
+        costs=ViewerCosts(),
+        start_date=str(market.dates[250]),
+    )
+    raw = tomllib.loads(Path("examples/viewer/04_leveraged_funnel_sample.toml").read_text(encoding="utf-8"))
+    preset_lev = parse_preset(raw, source_name="04_leveraged_funnel_sample.toml")
+    eq_m, metrics_m, exp_m = run_matched_baseline_series(preset_lev, market, vc.account, vc.costs, start_idx=250)
+    assert abs(exp_m - 1.25) <= 1e-6
+    assert abs(metrics_m["exposure"] - 1.25) <= 1e-6
+
+    bundle = build_viewer_bundle(vc, [preset_lev], market)
+    s0 = bundle["strategies"][0]
+    assert "baseline" in s0
+    assert abs(s0["baseline"]["exposure"] - 1.25) <= 1e-6
+    assert "1.25×" in s0["baseline"]["label"]
+    assert abs(s0["metrics"]["baseline_max_drawdown"] - s0["baseline"]["metrics"]["max_drawdown"]) <= 1e-6
+    expected_excess_pp = round((s0["metrics"]["total_return"] - s0["baseline"]["metrics"]["total_return"]) * 100.0, 2)
+    assert abs(s0["metrics"]["excess_total_pp"] - expected_excess_pp) <= 0.05

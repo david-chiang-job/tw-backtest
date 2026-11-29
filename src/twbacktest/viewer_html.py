@@ -826,16 +826,41 @@ table.trades tbody tr.selected { background: #dbeafe; }
     }).join("");
   }
 
+  function activeBaseline() {
+    const s = curStrat();
+    if (isReplayMode() && s.replay && s.replay.baseline) {
+      return s.replay.baseline;
+    }
+    if (s.baseline) {
+      return s.baseline;
+    }
+    return {
+      exposure: 1.0,
+      label: "開場 All-in",
+      equity: BUNDLE.baseline.equity,
+      metrics: BUNDLE.baseline.metrics,
+    };
+  }
+  function activeBaselineEquityAt(viewIdx) {
+    const s = curStrat();
+    if (isReplayMode() && s.replay && s.replay.baseline) {
+      const off = viewIdx - s.replay.as_of_index;
+      return (off >= 0 && off < s.replay.baseline.equity.length) ? s.replay.baseline.equity[off] : null;
+    }
+    const bl = activeBaseline();
+    return bl.equity[viewIdx];
+  }
   function renderKpis() {
     const m = isReplayMode() ? curStrat().replay.metrics : curStrat().metrics;
-    const bm = BUNDLE.baseline.metrics;
+    const bl = activeBaseline();
+    const bm = bl.metrics;
     const exCls = m.excess_total_pp >= 0 ? "pos" : "neg";
     const cards = [
       { label: "策略總報酬 / 倍數", val: `${fmtPct(m.total_return)}`, sub: `${fmtNum(m.multiple, 3)}× ｜ 終值 ${fmtNum(m.final_nav, 0)}`, cls: m.total_return >= 0 ? "pos" : "neg" },
-      { label: "開場 All-in 基準", val: `${fmtPct(bm.total_return)}`, sub: `${fmtNum(bm.multiple, 3)}× ｜ 終值 ${fmtNum(bm.final_nav, 0)}`, cls: "" },
-      { label: "相對 All-in 超額", val: fmtPP(m.excess_total_pp), sub: `年化超額 ${fmtPP(m.excess_cagr_pp)}`, cls: exCls },
-      { label: "年化報酬 CAGR", val: fmtPct(m.cagr), sub: `All-in ${fmtPct(bm.cagr)}`, cls: "" },
-      { label: "最大回撤 MDD", val: `-${(m.max_drawdown * 100).toFixed(2)}%`, sub: `All-in -${(m.baseline_max_drawdown * 100).toFixed(2)}%`, cls: "" },
+      { label: `${bl.label} 基準`, val: `${fmtPct(bm.total_return)}`, sub: `${fmtNum(bm.multiple, 3)}× ｜ 終值 ${fmtNum(bm.final_nav, 0)}`, cls: "" },
+      { label: `相對 ${bl.label} 超額`, val: fmtPP(m.excess_total_pp), sub: `年化超額 ${fmtPP(m.excess_cagr_pp)}`, cls: exCls },
+      { label: "年化報酬 CAGR", val: fmtPct(m.cagr), sub: `${bl.label} ${fmtPct(bm.cagr)}`, cls: "" },
+      { label: "最大回撤 MDD", val: `-${(m.max_drawdown * 100).toFixed(2)}%`, sub: `${bl.label} -${(m.baseline_max_drawdown * 100).toFixed(2)}%`, cls: "" },
       { label: "交易次數與勝率", val: `${m.trade_count} 筆`, sub: `買 ${m.buy_count} / 賣 ${m.sell_count} ｜ 勝率 ${m.win_rate == null ? "—" : fmtPct(m.win_rate, 1, false)} ｜ 空手 ${fmtPct(m.flat_ratio, 1, false)}`, cls: "" },
     ];
     $("kpi-grid").innerHTML = cards.map((c) => `
@@ -992,6 +1017,7 @@ table.trades tbody tr.selected { background: #dbeafe; }
     }
 
     const parts = [];
+    // Grid & Y labels
     yTicks.forEach((tv) => {
       const y = yOf(tv);
       if (y < PAD.t - 2 || y > H_MAIN - PAD.b + 2) return;
@@ -999,6 +1025,7 @@ table.trades tbody tr.selected { background: #dbeafe; }
       parts.push(`<text x="${PAD.l - 6}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="#64748b" font-family="var(--mono)">${fmtNum(tv, 0)}</text>`);
     });
 
+    // Holding position background shading (subtle)
     let segStart = -1;
     for (let i = sIdx; i <= eIdx + 1; i++) {
       const pv = i <= eIdx ? activePosAt(i) : null;
@@ -1012,6 +1039,7 @@ table.trades tbody tr.selected { background: #dbeafe; }
       }
     }
 
+    // X ticks
     const xCount = 6;
     for (let k = 0; k <= xCount; k++) {
       const idx = Math.round(sIdx + (k / xCount) * span);
@@ -1020,6 +1048,7 @@ table.trades tbody tr.selected { background: #dbeafe; }
       parts.push(`<text x="${x.toFixed(1)}" y="${H_MAIN - 8}" text-anchor="middle" font-size="11" fill="#64748b" font-family="var(--mono)">${BUNDLE.prices.dates[idx]}</text>`);
     }
 
+    // Overlay lines
     s.overlay_lines.forEach((ol) => {
       if (state.hiddenOverlays.has(ol.id)) return;
       const d = buildPolylineSegments(ol.values, sIdx, eIdx, xOf, yOf);
@@ -1028,6 +1057,7 @@ table.trades tbody tr.selected { background: #dbeafe; }
       parts.push(`<path d="${d}" fill="none" stroke="${esc(ol.color)}" stroke-width="1.3" ${dash} opacity="0.85"/>`);
     });
 
+    // Close price black line
     const closePath = buildPolylineSegments(closes, sIdx, eIdx, xOf, yOf);
     if (closePath) {
       parts.push(`<path d="${closePath}" fill="none" stroke="#111827" stroke-width="1.6"/>`);
@@ -1042,6 +1072,7 @@ table.trades tbody tr.selected { background: #dbeafe; }
       }
     }
 
+    // Trade markers
     activeTrades().forEach((t, idx) => {
       if (t.day_index < sIdx || t.day_index > eIdx) return;
       const x = xOf(t.day_index);
@@ -1056,6 +1087,7 @@ table.trades tbody tr.selected { background: #dbeafe; }
       }
     });
 
+    // Crosshair placeholder
     parts.push(`<line id="main-cross-x" x1="0" y1="${PAD.t}" x2="0" y2="${H_MAIN - PAD.b}" stroke="#94a3b8" stroke-dasharray="3,3" stroke-width="1" visibility="hidden"/>`);
     parts.push(`<circle id="main-cross-dot" cx="0" cy="0" r="3.5" fill="#111827" stroke="#fff" stroke-width="1.5" visibility="hidden"/>`);
     svg.innerHTML = parts.join("");
@@ -1074,14 +1106,16 @@ table.trades tbody tr.selected { background: #dbeafe; }
 
     if (state.subTab === "equity") {
       const modeLbl = isReplayMode() ? "重播淨值" : "策略淨值";
-      $("sub-legend").innerHTML = `<span style="color:#2563eb;font-weight:700;">— ${modeLbl}</span> ｜ <span style="color:#64748b;">--- 開場 All-in 基準</span>（視窗起點歸一 = 1.00×）`;
+      const bl = activeBaseline();
+      $("sub-legend").innerHTML = `<span style="color:#2563eb;font-weight:700;">— ${modeLbl}</span> ｜ <span style="color:#64748b;">--- ${esc(bl.label)} 基準</span>（視窗起點歸一 = 1.00×）`;
       const eqArr = Array.from({ length: N }, (_, idx) => activeEquityAt(idx));
+      const blArr = Array.from({ length: N }, (_, idx) => activeBaselineEquityAt(idx));
       let normIdx = sIdx;
       while (normIdx <= eIdx && (eqArr[normIdx] == null || eqArr[normIdx] <= 0)) normIdx++;
       const s0 = (normIdx <= eIdx && eqArr[normIdx]) ? eqArr[normIdx] : 1;
-      const b0 = BUNDLE.baseline.equity[Math.min(normIdx, N - 1)] || 1;
+      const b0 = (normIdx <= eIdx && blArr[normIdx] != null && blArr[normIdx] > 0) ? blArr[normIdx] : 1;
       const sNorm = eqArr.map((v) => (v != null ? v / s0 : null));
-      const bNorm = BUNDLE.baseline.equity.map((v, idx) => (eqArr[idx] != null ? v / b0 : null));
+      const bNorm = blArr.map((v, idx) => (eqArr[idx] != null && v != null ? v / b0 : null));
       let minV = Infinity, maxV = -Infinity;
       for (let i = sIdx; i <= eIdx; i++) {
         if (sNorm[i] != null && isFinite(sNorm[i])) {
@@ -1106,6 +1140,7 @@ table.trades tbody tr.selected { background: #dbeafe; }
       parts.push(`<path d="${buildPolylineSegments(bNorm, sIdx, eIdx, xOf, yOf)}" fill="none" stroke="#64748b" stroke-width="1.3" stroke-dasharray="4,3"/>`);
       parts.push(`<path d="${buildPolylineSegments(sNorm, sIdx, eIdx, xOf, yOf)}" fill="none" stroke="#2563eb" stroke-width="1.8"/>`);
     } else if (state.subTab === "position") {
+      // 空心折線（fill="none"，不填滿色塊）
       $("sub-legend").innerHTML = `<span style="color:#0f766e;font-weight:700;">— 總持股水位（空心折線，0%–100%）</span>`;
       const yOf = (v) => PAD.t + (1 - v) * ph;
       [0, 0.25, 0.5, 0.75, 1.0].forEach((tv) => {
@@ -1230,7 +1265,7 @@ table.trades tbody tr.selected { background: #dbeafe; }
         `<strong>${BUNDLE.prices.dates[i]}</strong>`,
         `收盤 ${fmtNum(BUNDLE.prices.close[i])} (開 ${fmtNum(BUNDLE.prices.open[i])} / 高 ${fmtNum(BUNDLE.prices.high[i])} / 低 ${fmtNum(BUNDLE.prices.low[i])})`,
         `策略淨值 ${fmtNum(activeEquityAt(i), 0)} ｜ 持股 ${fmtPct(activePosAt(i), 1, false)}`,
-        `All-in 淨值 ${fmtNum(BUNDLE.baseline.equity[i], 0)}`,
+        `${esc(activeBaseline().label)} 淨值 ${activeBaselineEquityAt(i) == null ? "—" : fmtNum(activeBaselineEquityAt(i), 0)}`,
       ];
       s.overlay_lines.forEach((ol) => {
         if (!state.hiddenOverlays.has(ol.id) && ol.values[i] != null) {

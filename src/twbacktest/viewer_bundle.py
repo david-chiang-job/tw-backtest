@@ -17,7 +17,7 @@ import numpy as np
 from .data import Market
 from .viewer_config import PortfolioStateConfig, PresetConfig, ViewerConfig
 from .viewer_engine import _compute_metrics, preset_warmup_days, run_baseline_series
-from .viewer_replay import align_as_of_date, simulate_preset_full, simulate_preset_replay
+from .viewer_replay import align_as_of_date, run_matched_baseline_series, simulate_preset_full, simulate_preset_replay
 
 SCHEMA_VERSION = 1
 PACKAGE = "tw-backtest"
@@ -81,7 +81,22 @@ def build_viewer_bundle(
         res = simulate_preset_full(preset, market, viewer_config.account, viewer_config.costs, start_idx=start_idx)
         eff_acc = preset.account or viewer_config.account
         eff_costs = preset.costs or viewer_config.costs
-        if eff_acc == viewer_config.account and eff_costs == viewer_config.costs:
+        has_lev_bucket = preset.kind != "tiers" and any(
+            abs(float(b.leverage) - 1.0) > 1e-12 or abs(float(b.annual_drag)) > 1e-12
+            for b in preset.buckets
+        )
+        strat_baseline = None
+        if has_lev_bucket:
+            b_eq, b_metrics, b_exp = run_matched_baseline_series(
+                preset, market, eff_acc, eff_costs, start_idx=start_idx
+            )
+            strat_baseline = {
+                "exposure": round(b_exp, 4),
+                "label": f"同曝險 {b_exp:.2f}× All-in" if abs(b_exp - 1.0) > 1e-4 else "開場 All-in",
+                "equity": _round_list(b_eq, 2),
+                "metrics": b_metrics,
+            }
+        elif eff_acc == viewer_config.account and eff_costs == viewer_config.costs:
             b_eq = baseline_eq
         else:
             b_eq, _ = run_baseline_series(market, eff_acc, eff_costs, start_idx=start_idx)
@@ -119,6 +134,7 @@ def build_viewer_bundle(
                     "tomorrow_signals": rep.tomorrow_signals,
                     "metrics": rep.metrics,
                     "rebalance_stats": rep.rebalance_stats,
+                    "baseline": rep.baseline,
                 }
 
         strat_entry = {
@@ -136,6 +152,8 @@ def build_viewer_bundle(
             "metrics": metrics,
             "tomorrow_signals": res.tomorrow_signals,
         }
+        if strat_baseline is not None:
+            strat_entry["baseline"] = strat_baseline
         if replay_dict is not None:
             strat_entry["replay"] = replay_dict
         strategies_out.append(strat_entry)

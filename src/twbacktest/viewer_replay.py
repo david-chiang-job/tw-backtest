@@ -43,6 +43,7 @@ class ReplayResult:
     tomorrow_signals: dict
     metrics: dict
     rebalance_stats: dict
+    baseline: dict | None = None
 
 
 def build_leveraged_nav(close: np.ndarray, leverage: float = 1.0, annual_drag: float = 0.0) -> np.ndarray:
@@ -111,6 +112,74 @@ def route_cash_underweight(
         if sw > 0.0:
             out = float(amount) * (w / sw)
     return out
+
+
+def run_matched_baseline_series(
+    preset: PresetConfig,
+    market,
+    account: Account,
+    costs: ViewerCosts,
+    *,
+    start_idx: int = 0,
+) -> tuple[np.ndarray, dict, float]:
+    """依 Preset 各桶目標權重與槓桿計算同曝險 All-in 基準淨值曲線與績效。
+
+    - 若 Preset 所有桶皆為 1.0× 且無年化耗損（或為 tiers 策略），直接委派給 run_baseline_series，
+      與純 1× All-in 基準完全一致。
+    - 若任一桶含槓桿（例如 20% 2× + 80% 1× = 1.20×），起跑日開盤依各桶目標權重一次買滿對應
+      1× / 合成槓桿標的並持有至期末，套用相同買入手續費與滑價，讓超額報酬與回撤比較落在同曝險基準。
+    """
+    from .viewer_engine import DAYS_PER_YEAR, run_baseline_series
+
+    if preset.kind == "tiers" or not preset.buckets:
+        eq, m = run_baseline_series(market, account, costs, start_idx=start_idx)
+        return eq, m, 1.0
+
+    has_lev = any(
+        abs(float(b.leverage) - 1.0) > 1e-12 or abs(float(b.annual_drag)) > 1e-12
+        for b in preset.buckets
+    )
+    target_exposure = sum(float(b.weight) * float(b.leverage) for b in preset.buckets)
+    if not has_lev:
+        eq, m = run_baseline_series(market, account, costs, start_idx=start_idx)
+        return eq, m, round(target_exposure, 4)
+
+    n = len(market.close)
+    s0 = max(0, min(int(start_idx), n - 1))
+    m_len = n - s0
+    equity = np.zeros(m_len, dtype=np.float64)
+    init_cash = float(account.cash)
+    open_s0 = float(market.open[s0])
+    close_arr = np.asarray(market.close, dtype=np.float64)
+
+    for b in preset.buckets:
+        w = float(b.weight)
+        if w <= 0.0:
+            continue
+        lev = float(b.leverage)
+        drag = float(b.annual_drag)
+        nav = build_leveraged_nav(close_arr, leverage=lev, annual_drag=drag)
+        entry_px = leveraged_price_at(nav, close_arr, s0, open_s0, leverage=lev, annual_drag=drag)
+        fill_px = entry_px * (1.0 + float(costs.slippage))
+        alloc_cash = init_cash * w
+        units = alloc_cash / (fill_px * (1.0 + float(costs.buy_fee)))
+        equity += units * nav[s0:]
+
+    cal_days = max(1, int((market.dates[-1] - market.dates[s0]).astype(np.int64)))
+    years = cal_days / DAYS_PER_YEAR
+    mult = float(equity[-1]) / init_cash if init_cash > 0.0 else 1.0
+    cagr = (mult ** (1.0 / years) - 1.0) if mult > 0.0 else -1.0
+    peaks = np.maximum.accumulate(np.maximum(equity, init_cash))
+    mdd = float(np.max(1.0 - equity / peaks)) if init_cash > 0.0 else 0.0
+    metrics = {
+        "final_nav": round(float(equity[-1]), 2),
+        "multiple": round(mult, 6),
+        "total_return": round(mult - 1.0, 6),
+        "cagr": round(cagr, 6),
+        "max_drawdown": round(mdd, 6),
+        "exposure": round(target_exposure, 4),
+    }
+    return equity, metrics, round(target_exposure, 4)
 
 
 def align_as_of_date(dates, requested_date: str) -> tuple[int, str, bool]:
@@ -187,6 +256,7 @@ def _build_check_mask(dates, is_payday: np.ndarray, schedule: str) -> np.ndarray
         return np.ones(n, dtype=bool)
     if schedule == "payday":
         return is_payday.copy()
+    # default: month_start (first trading day of each calendar month)
     mask = np.zeros(n, dtype=bool)
     months = [str(d)[:7] for d in dates]
     for i in range(1, n):
@@ -302,9 +372,11 @@ def run_buckets_lockstep(
     drags = np.array([float(b.annual_drag) for b in buckets], dtype=np.float64)
     bname_to_idx = {b.name: i for i, b in enumerate(buckets)}
 
+    # 預先計算全歷史指標與合成槓桿淨值（嚴格零前視、基準日前完整預熱）
     series_list = [_precompute_bucket_series(b, market) for b in buckets]
     nav_list = [build_leveraged_nav(close, b.leverage, b.annual_drag) for b in buckets]
 
+    # 初始化各桶狀態
     cash = np.zeros(m, dtype=np.float64)
     units = np.zeros(m, dtype=np.float64)
     avg_cost: list[float | None] = [None] * m
@@ -348,6 +420,7 @@ def run_buckets_lockstep(
                 inv_alloc[i] = take
                 rem_inv -= take
             if rem_inv > 1e-9:
+                # 理論上不會發生，保底補到最後一桶
                 inv_alloc[order[-1]] += rem_inv
             rem_cap = np.maximum(0.0, tot_cap * target_w - inv_alloc)
             sum_rem = float(np.sum(rem_cap))
@@ -366,6 +439,7 @@ def run_buckets_lockstep(
                     if ex["type"] == "trailing_stop" and peak_close[i] >= avg_cost[i] * (1.0 + float(ex["activate_gain"])):
                         trailing_active[i] = True
         else:
+            # advanced per-bucket mode
             for bs in portfolio_state.buckets:
                 i = bname_to_idx[bs.name]
                 px0 = float(nav_list[i][as_of_raw_idx])
@@ -400,6 +474,7 @@ def run_buckets_lockstep(
     daily_cf_amt, daily_cf_notes, is_payday = _build_cashflow_schedule(dates, as_of_raw_idx, as_of_aligned, portfolio_state)
     check_mask = _build_check_mask(dates, is_payday, reb.check_schedule)
 
+    # 紀錄序列（長度 = n，最後依 as_of_raw_idx 切片）
     total_equity = np.full(n, np.nan, dtype=np.float64)
     total_position = np.full(n, np.nan, dtype=np.float64)
     eff_leverage = np.full(n, np.nan, dtype=np.float64)
@@ -421,13 +496,14 @@ def run_buckets_lockstep(
         exec_p = px_raw * (1.0 + slip)
         if exec_p <= 0.0:
             return False
+        # 全額投入（扣除手續費與滑價）
         denom = px_raw * (1.0 + bf)
         qty = amount / denom
         if qty <= 1e-12:
             return False
         gross = qty * px_raw
         fee = gross * raw_bf
-        total_cost = amount
+        total_cost = amount  # gross * (1 + bf) == amount
         old_cost_tot = units[idx] * (avg_cost[idx] or 0.0)
         units[idx] += qty
         avg_cost[idx] = (old_cost_tot + total_cost) / units[idx]
@@ -473,6 +549,7 @@ def run_buckets_lockstep(
             cash[:] += alloc
             stage2_sweeps += 1
 
+    # 若為基準日重播：第 as_of_raw_idx 日視為當日收盤後快照，先寫入當日淨值並檢查收盤觸發狀態
     loop_start = as_of_raw_idx
     if is_replay:
         d0 = as_of_raw_idx
@@ -484,6 +561,7 @@ def run_buckets_lockstep(
         for k in range(m):
             if units[k] > 0.0 and avg_cost[k] is not None and abs(leverages[k] - 1.0) <= 1e-12:
                 cost_lines[k][d0] = float(avg_cost[k])
+            # 若基準日收盤即達警戒門檻（且未持股未警戒），同步更新警戒狀態
             ent_k = buckets[k].reentry if (has_exited_once[k] and buckets[k].reentry is not None) else buckets[k].entry
             if units[k] == 0.0 and ent_k["type"] == "drawdown_rebound" and not armed_rebound[k]:
                 arm_trig = float(series_list[k][f"{'reentry' if (has_exited_once[k] and buckets[k].reentry is not None) else 'entry'}_arm_trig"][d0])
@@ -507,6 +585,7 @@ def run_buckets_lockstep(
 
         did_trade = [False] * m
 
+        # 1. 處理昨日收盤確認之次日開盤賣出（各桶出場訊號 + 槓桿寬護欄降檔）
         for k in range(m):
             if pending_sell[k] and units[k] > 0.0:
                 px_open = leveraged_price_at(nav_list[k], close, d, o, leverages[k], drags[k])
@@ -522,7 +601,7 @@ def run_buckets_lockstep(
                 pending_sell[k] = False
                 pending_sell_reason[k] = ""
                 if ex_mp is not None and trade_ret is not None and trade_ret < ex_mp - 1e-12:
-                    pass
+                    pass  # 保本攔截
                 else:
                     if trade_ret is not None and trade_ret < -1e-9:
                         loss_sells += 1
@@ -554,6 +633,7 @@ def run_buckets_lockstep(
                     )
                     _stage2_sweep(k, d, o)
 
+        # 1b. 槓桿寬護欄降檔（次日開盤零虧損轉回目標桶或落後桶）
         for k in range(m):
             if pending_guardrail_sell[k] > 1.0 and units[k] > 0.0:
                 sell_amt = float(pending_guardrail_sell[k])
@@ -608,6 +688,7 @@ def run_buckets_lockstep(
                             alloc = route_cash_underweight(proceeds, cash, mv_op, target_w, exclude_idx=k)
                             cash[:] += alloc
 
+        # 2. 處理昨日收盤確認之次日開盤買進
         for k in range(m):
             if pending_buy[k] and cash[k] > 1.0:
                 reason_now = pending_buy_reason[k]
@@ -622,6 +703,7 @@ def run_buckets_lockstep(
                 pending_buy[k] = False
                 pending_buy_reason[k] = ""
 
+        # 3. 當日新資金注入（單筆或固定月投，於開盤撥入）
         if d in daily_cf_amt and daily_cf_amt[d] > 0.0:
             cf_amt = float(daily_cf_amt[d])
             total_injected += cf_amt
@@ -637,6 +719,7 @@ def run_buckets_lockstep(
             else:
                 alloc = route_cash_underweight(cf_amt, cash, mv_op, target_w)
 
+            # core_cash_mode == "buy_now"：若長抱核心群組已有持股，剛撥進核心的新資金直接於開盤買進
             hold_indices = [j for j in range(m) if buckets[j].exit["type"] == "hold"]
             core_active = any(units[j] > 0.0 for j in hold_indices)
             alloc_record = {buckets[j].name: round(float(alloc[j]), 2) for j in range(m) if alloc[j] > 0.01}
@@ -653,6 +736,7 @@ def run_buckets_lockstep(
                 "allocations": alloc_record,
             })
 
+        # 4. 盤中觸價進出場與收盤狀態更新
         for k in range(m):
             b = buckets[k]
             ser = series_list[k]
@@ -666,6 +750,7 @@ def run_buckets_lockstep(
             ent_band = tuple(ent.get("band", (0.10, 0.90)))
             lower_ent, upper_ent = _touch_bounds(o, h, lo_p, c, ent_band)
 
+            # 4a. 進場（空手，或手上有待命現金可加碼）
             if cash[k] > 1.0 and not did_trade[k]:
                 if ent_type in ("ma_below", "drawdown_below"):
                     trig = float(ser[f"{active_tag}_trig"][d])
@@ -717,6 +802,7 @@ def run_buckets_lockstep(
                             elif trough_close[k] is not None and c < float(trough_close[k]):
                                 trough_close[k] = c
 
+            # 4b. 出場（持股中）
             if units[k] > 0.0 and not did_trade[k]:
                 ac = avg_cost[k]
                 assert ac is not None
@@ -873,6 +959,7 @@ def run_buckets_lockstep(
                 if units[k] > 0.0 and peak_close[k] is not None and px_c > float(peak_close[k]):
                     peak_close[k] = px_c
 
+        # 5. 收盤估值與槓桿寬護欄檢核（Stage 3）
         mv_cl = np.array([units[k] * float(nav_list[k][d]) for k in range(m)], dtype=np.float64)
         tot_nav = float(np.sum(cash) + np.sum(mv_cl))
         total_equity[d] = tot_nav
@@ -887,6 +974,7 @@ def run_buckets_lockstep(
                     if w_act > float(target_w[k]) + float(reb.guardrail_band) and net_cl >= float(avg_cost[k]) - 1e-12:
                         pending_guardrail_sell[k] = float(mv_cl[k]) - float(target_w[k]) * tot_nav
 
+    # 組合覆蓋線與副圖指標
     all_overlays: list[dict] = []
     all_subs: list[dict] = []
     for k in range(m):
@@ -936,6 +1024,7 @@ def run_buckets_lockstep(
                 "values": [round(float(v), 4) if np.isfinite(v) else None for v in ser["exit_drop_sigma"][as_of_raw_idx:]],
             })
 
+    # 計算期末快照與明日觸發條件（含具體預估下單金額）
     final_nav = float(total_equity[-1])
     end_states: list[BucketEndState] = []
     tomorrow_buckets: list[dict] = []
@@ -958,6 +1047,7 @@ def run_buckets_lockstep(
         )
         end_states.append(es)
         tb_raw = compute_bucket_tomorrow(b, market, es)
+        # 針對槓桿桶修正 unrealized_return 以合成淨值計算
         last_px_k = float(nav_list[k][-1])
         if avg_cost[k] is not None and avg_cost[k] > 0.0 and abs(leverages[k] - 1.0) > 1e-12:
             tb_raw["unrealized_return"] = round(last_px_k / float(avg_cost[k]) - 1.0, 6)
@@ -991,6 +1081,7 @@ def run_buckets_lockstep(
             "cost_assumed": bool(cost_assumed[k]),
         })
 
+    # 交易排序與補算交易後總持股水位
     trades.sort(key=lambda t: (t.day_index, 0 if t.side == "buy" else 1, t.bucket))
     for tr in trades:
         tr.position_after = round(float(total_position[tr.day_index]), 6)
@@ -1076,7 +1167,8 @@ def simulate_preset_replay(
     replay_dates = market.dates[as_of_raw_idx:]
     init_cap = float(extra["initial_total"])
     base_acc = Account(cash=init_cap if init_cap > 0.0 else acc.cash, cash_rate=acc.cash_rate)
-    b_eq, _ = run_baseline_series(market, base_acc, cst, start_idx=as_of_raw_idx)
+    b_eq, b_metrics, b_exp = run_matched_baseline_series(preset, market, base_acc, cst, start_idx=as_of_raw_idx)
+    b_label = f"同曝險 {b_exp:.2f}× All-in" if abs(b_exp - 1.0) > 1e-4 else "開場 All-in"
     metrics = _compute_metrics(
         replay_dates,
         sim_res.equity,
@@ -1107,6 +1199,12 @@ def simulate_preset_replay(
         tomorrow_signals=sim_res.tomorrow_signals,
         metrics=metrics,
         rebalance_stats=extra["rebalance_stats"],
+        baseline={
+            "exposure": round(b_exp, 4),
+            "label": b_label,
+            "equity": [round(float(v), 2) if np.isfinite(v) else None for v in b_eq],
+            "metrics": b_metrics,
+        },
     )
 
 
@@ -1142,6 +1240,7 @@ def simulate_preset_full(
             enriched = []
             tot_cash = 0.0
             for b, tb in zip(preset.buckets, tm_buckets):
+                # 估算單桶期末市值與現金（單桶精確、多桶依權重近似，若需精確多桶請用 lockstep）
                 if len(preset.buckets) == 1:
                     end_mv = final_nav * float(res.position[-1])
                     end_cash = max(0.0, final_nav - end_mv)
