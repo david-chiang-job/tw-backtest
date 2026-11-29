@@ -26,6 +26,7 @@ from .runner import run_strategies
 from .scoring import RANK_BY, WindowMetrics, rank, summarize
 from .viewer_bundle import build_viewer_bundle, write_viewer_bundle
 from .viewer_config import load_portfolio_state, load_presets_dir, load_viewer_config
+from .report_html import write_report_html
 from .viewer_html import write_viewer_html
 from .viewer_server import CHILD_ENV_FLAG, run_with_code_watcher, serve_viewer
 
@@ -256,6 +257,11 @@ def cmd_viewer(a):
     print(f"策略 {len(presets)} 套，交易日 {len(market.dates)} 天，已產出 {out_html}")
 
 
+def cmd_report(a):
+    out_html = write_report_html(a.spec, a.out)
+    print(f"已產出研究報告離線預覽：{out_html}")
+
+
 def cmd_serve(a):
     if a.watch_code and os.environ.get(CHILD_ENV_FLAG) != "1":
         child_argv = ["serve", "--config", a.config, "--host", a.host, "--port", str(a.port), "--no-watch-code"]
@@ -326,6 +332,10 @@ def main(argv=None):
     sv.add_argument("--no-watch-code", action="store_false", dest="watch_code", default=True, help="停用 twbacktest 原始碼變動自動重啟")
     sv.add_argument("--quiet", action="store_true", help="減少 HTTP 存取日誌輸出")
     sv.set_defaults(fn=cmd_serve)
+    rp = sub.add_parser("report", help="依通用 ReportSpec JSON 產出與看盤同風格的離線互動研究報告 HTML")
+    rp.add_argument("--spec", required=True, help="report_spec.json 路徑")
+    rp.add_argument("--out", required=True, help="輸出離線 HTML 路徑")
+    rp.set_defaults(fn=cmd_report)
     a = ap.parse_args(argv)
     try:
         rc = a.fn(a)
