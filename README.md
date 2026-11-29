@@ -334,6 +334,43 @@ SVG 只從這四份檔畫成，所以也能不重跑回測重畫：
 只用 `windows.csv` 重算評分與排名，不用行情與設定檔；不加 `--out` 就印到終端機，`--by` 預設是主排名欄。
 `baseline` 會算分數但不進名次。
 
+## 靜態單檔 HTML 訊號檢視與明日觸發工具（`twbacktest viewer`）
+
+`twbacktest viewer` 讀取外部 `viewer.toml` 與固定策略資料夾內的 `*.toml`，執行全期回測、對比開場全倉基準、反推明日（`T+1`）觸發價位與漲跌幅，並產出**零相依單檔離線 HTML＋互動 SVG**（無須伺服器、無外部 CDN，Chrome 直接雙擊開啟即可使用）。
+
+### 快速開始（合成行情範例）
+
+```text
+.venv/Scripts/python -m twbacktest.synthetic --out examples/data --with-volume
+.venv/Scripts/twbacktest viewer --config examples/viewer/viewer.toml
+```
+
+產出的單檔 HTML 位於 `examples/out/viewer.html`（`examples/data/` 與 `examples/out/` 皆不進 git）。
+命令列支援覆蓋路徑，方便接在既有的每日行情更新腳本尾端：
+
+```text
+twbacktest viewer --config <viewer.toml> [--data-dir <行情資料夾>] [--presets-dir <策略資料夾>] [--output <輸出.html>] [--bundle-out <ViewerBundle.json>]
+```
+
+> **提醒**：請將自己的 `viewer.toml`、真實行情 CSV、私人 `presets/*.toml` 與產出 HTML 放於本 repo 外部，不要提交進公開儲存庫。
+
+### 輸入契約（`viewer.toml` 與獨立 Preset TOML）
+
+- **`viewer.toml`**：只宣告 `[data]`（沿用既有 `taiex.csv`、`taiex-total-return.csv` 與選填 `taiex-volume.csv`）、`[presets].dir`（自動掃描其內全部 `*.toml` 渲染為分組選單）、`[output].html`、`[account]` 與 `[costs]`（含選填單邊 `slippage`）。
+- **Preset TOML**：與大範圍掃參設定（`examples/basic.toml`）分離，支援三種宣告模式（新增／刪除檔案重跑即自動增減 UI 選單）：
+  1. **核心檔位模式（`[[tiers]]`）**：沿用既有 `tw-backtest` 檔位與 `[fill]` 語法，直接呼叫核心成交引擎。
+  2. **單桶狀態機模式（`[entry]` / `[exit]` / 選填 `[reentry]`）**：組合內建通用積木：
+     - 進場：`ma_below`、`drawdown_below`、`drawdown_rebound`（右側反彈確認，選填 ATR 波動門檻）
+     - 出場：`hold`、`trailing_stop`（移動停利含保本防線）、`right_shoulder_breakdown`（右肩破均線＋量比與波動跌幅門檻）、`ma_above`
+  3. **多桶組合模式（`[[buckets]]`）**：將總資金依 `weight`（總和為 `1.0`）拆為多個獨立資金池，各桶可獨立宣告 `entry` / `exit` / `reentry`。
+
+### 內部資料契約（`ViewerBundle` JSON）
+
+回測與明日反推模組只負責產出帶 `schema_version` 的 `ViewerBundle` JSON（含 `meta`、`prices`、`baseline`、`strategies[]`），前端模板（`twbacktest.viewer_html`）完全不接觸回測核心：
+
+- 每套策略包含：`equity`（逐日淨值）、`position`（逐日總持股水位 0%–100%，副圖以空心折線呈現）、`trades`（逐筆買賣與單筆報酬）、`overlay_lines`（動態觸發線／成本線）、`sub_indicators`（量比、波動跌幅等副圖序列）、`metrics`（總報酬、年化、相對 All-in 超額百分點、最大回撤、勝率與空手佔比）、`tomorrow_signals`（最新收盤狀態機快照與明日觸發價位／漲跌幅／執行方式）。
+- UI 不提供即時調參控件，專注於策略切換、區間與線性／對數切換、互動 SVG 縮放平移、點擊歷史成交跳轉、一鍵匯出 SVG，以及明日觸發面板附帶之盤中輕量點數／漲跌幅比對框。
+
 ## 合成行情
 
 用固定種子產生合成行情，供範例與測試使用，同一種子輸出逐位元組相同：
