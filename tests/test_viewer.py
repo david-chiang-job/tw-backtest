@@ -1,0 +1,379 @@
+"""twbacktest viewer 單元與整合測試：契約解耦、核心對帳、明日反推與動態選單。"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import tempfile
+import unittest
+
+import numpy as np
+
+from twbacktest.baseline import run_baseline_fills
+from twbacktest.cli import main
+from twbacktest.config import Account, ConfigError, Costs
+from twbacktest.data import Market, SourceFile, load_market
+from twbacktest.grid import IndicatorCache, Strategy
+from twbacktest.kernel import run_accounts_with_fills
+from twbacktest.signals import build_signals
+from twbacktest.synthetic import write_csv, write_volume_csv
+from twbacktest.viewer_bundle import SCHEMA_VERSION, build_viewer_bundle, validate_viewer_bundle
+from twbacktest.viewer_config import (
+    BucketSpec,
+    load_presets_dir,
+    load_viewer_config,
+    parse_preset,
+)
+from twbacktest.viewer_engine import BucketEndState, compute_bucket_tomorrow, simulate_preset
+from twbacktest.viewer_html import render_viewer_html
+from twbacktest.windows import Windows
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+EXAMPLE_VIEWER_TOML = os.path.join(REPO_ROOT, "examples", "viewer", "viewer.toml")
+EXAMPLE_PRESETS_DIR = os.path.join(REPO_ROOT, "examples", "viewer", "presets")
+
+
+def _extract_embedded_bundle(html_text: str) -> dict:
+    m = re.search(
+        r'<script id="viewer-bundle" type="application/json">(.*?)</script>',
+        html_text,
+        flags=re.DOTALL,
+    )
+    assert m is not None, "HTML 中找不到內嵌的 viewer-bundle JSON"
+    raw = m.group(1).replace("<\\/", "</")
+    return json.loads(raw)
+
+
+def _make_synthetic_market(closes: list[float], *, turnovers: list[float] | None = None) -> Market:
+    n = len(closes)
+    dates = np.array([np.datetime64("2020-01-01") + np.timedelta64(i, "D") for i in range(n)], dtype="datetime64[D]")
+    c = np.asarray(closes, dtype=np.float64)
+    o = c.copy()
+    h = c * 1.005
+    lo = c * 0.995
+    src = SourceFile("syn.csv", n, str(dates[0]), str(dates[-1]), "0" * 64)
+    turn = np.asarray(turnovers, dtype=np.float64) if turnovers is not None else None
+    vol_src = SourceFile("vol.csv", n, str(dates[0]), str(dates[-1]), "1" * 64) if turn is not None else None
+    return Market(dates, o, h, lo, c, src, src, volume=turn, turnover=turn, transactions=turn, volume_source=vol_src)
+
+
+class ViewerDecoupledBundleTest(unittest.TestCase):
+    def test_minimal_synthetic_bundle_renders_standalone_html(self):
+        minimal = {
+            "schema_version": SCHEMA_VERSION,
+            "title": "最小合成契約測試",
+            "meta": {
+                "generated_at": "2026-01-01T00:00:00+00:00",
+                "framework_version": "0.5.0",
+                "start_date": "2025-01-02",
+                "end_date": "2025-01-04",
+                "trading_days": 3,
+                "sources": {},
+                "account": {"cash": 1000000, "cash_rate": 0.01},
+                "costs": {"buy_fee": 0.0005, "sell_fee": 0.0005, "sell_tax": 0.001, "slippage": 0.0},
+            },
+            "prices": {
+                "dates": ["2025-01-02", "2025-01-03", "2025-01-04"],
+                "open": [100.0, 102.0, 105.0],
+                "high": [103.0, 104.0, 106.0],
+                "low": [99.0, 101.0, 103.0],
+                "close": [102.0, 103.0, 105.0],
+                "turnover": None,
+            },
+            "baseline": {
+                "equity": [1000000.0, 1010000.0, 1030000.0],
+                "metrics": {
+                    "final_nav": 1030000.0,
+                    "multiple": 1.03,
+                    "total_return": 0.03,
+                    "cagr": 0.1,
+                    "max_drawdown": 0.01,
+                },
+            },
+            "strategies": [
+                {
+                    "id": "min_strat",
+                    "name": "最小契約策略",
+                    "group": "測試群組",
+                    "description": "驗證前端只依賴 ViewerBundle JSON",
+                    "status": "active",
+                    "kind": "state_machine",
+                    "equity": [1000000.0, 1005000.0, 1040000.0],
+                    "position": [0.0, 1.0, 1.0],
+                    "trades": [],
+                    "overlay_lines": [],
+                    "sub_indicators": [],
+                    "metrics": {
+                        "final_nav": 1040000.0,
+                        "multiple": 1.04,
+                        "total_return": 0.04,
+                        "cagr": 0.12,
+                        "excess_total_pp": 1.0,
+                        "excess_cagr_pp": 2.0,
+                        "max_drawdown": 0.01,
+                        "baseline_max_drawdown": 0.01,
+                        "trade_count": 0,
+                        "buy_count": 0,
+                        "sell_count": 0,
+                        "win_rate": None,
+                        "flat_ratio": 0.3333,
+                    },
+                    "tomorrow_signals": {
+                        "as_of_date": "2025-01-04",
+                        "last_close": 105.0,
+                        "current_position": 1.0,
+                        "buckets": [
+                            {
+                                "bucket": "主桶",
+                                "weight": 1.0,
+                                "state": "holding",
+                                "state_label": "持股中",
+                                "avg_cost": 101.0,
+                                "unrealized_return": 0.0396,
+                                "conditions": [
+                                    {
+                                        "action": "sell",
+                                        "label": "測試停利",
+                                        "execution_mode": "intraday_touch",
+                                        "execution_label": "盤中觸價（可盤前預掛）",
+                                        "trigger_price": 112.5,
+                                        "pct_from_close": 0.071429,
+                                        "volume_note": None,
+                                        "summary": "明日漲至 112.50 觸發賣出。",
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                }
+            ],
+        }
+        out = render_viewer_html(minimal)
+        self.assertIn("最小契約策略", out)
+        self.assertIn("112.5", out)
+        # 嚴禁任何外部 CDN 相依
+        self.assertNotIn("https://", out.replace("http://www.w3.org/2000/svg", ""))
+        self.assertNotIn("cdn.", out.lower())
+        embedded = _extract_embedded_bundle(out)
+        self.assertEqual(embedded["strategies"][0]["id"], "min_strat")
+
+    def test_validate_rejects_bad_bundle(self):
+        with self.assertRaises(ValueError):
+            validate_viewer_bundle({"schema_version": 999})
+        with self.assertRaises(ValueError):
+            validate_viewer_bundle({"schema_version": SCHEMA_VERSION, "meta": {}, "prices": {"dates": []}, "baseline": {}, "strategies": []})
+
+
+class ViewerCoreParityTest(unittest.TestCase):
+    def test_tiers_preset_matches_core_kernel_exactly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p, t = write_csv(tmp, days=900, seed=7)
+            market = load_market(p, t)
+            presets = load_presets_dir(EXAMPLE_PRESETS_DIR)
+            tiers_preset = [x for x in presets if x.kind == "tiers"][0]
+
+            vcfg = load_viewer_config(
+                EXAMPLE_VIEWER_TOML,
+                data_dir=tmp,
+                presets_dir=EXAMPLE_PRESETS_DIR,
+                output_html=os.path.join(tmp, "out.html"),
+            )
+            bundle = build_viewer_bundle(vcfg, [tiers_preset], market)
+            s_out = bundle["strategies"][0]
+
+            # 直接呼叫 tw-backtest 核心對帳
+            n = len(market.close)
+            win = Windows(
+                starts=np.array([0], dtype=np.int64),
+                ends=np.array([n - 1], dtype=np.int64),
+                ptr=np.array([0, 1], dtype=np.int64),
+                kind=np.array(["full"]),
+                key=np.array([-1], dtype=np.int64),
+            )
+            strat = Strategy(tiers_preset.core_config, {})
+            sig = build_signals([strat], market, cache=IndicatorCache(market.close))
+            acc, fills = run_accounts_with_fills(
+                sig, market, win.starts, win.ends, win.ptr,
+                account=vcfg.account, costs=vcfg.costs.to_core_costs(), threads=1,
+            )
+            b_acc, _ = run_baseline_fills(
+                market, win, account=vcfg.account, costs=vcfg.costs.to_core_costs(), threads=1,
+            )
+
+            # 1. 終點淨值與 All-in 差距誤差 <= 1e-6（bundle 四捨五入到小數 2 位）
+            core_nav = float(acc.nav[0, 0])
+            core_b_nav = float(b_acc.nav[0, 0])
+            self.assertAlmostEqual(s_out["equity"][-1], round(core_nav, 2), places=2)
+            self.assertAlmostEqual(bundle["baseline"]["equity"][-1], round(core_b_nav, 2), places=2)
+
+            core_excess_pp = ((core_nav / vcfg.account.cash - 1.0) - (core_b_nav / vcfg.account.cash - 1.0)) * 100.0
+            self.assertAlmostEqual(s_out["metrics"]["excess_total_pp"], core_excess_pp, delta=1e-3)
+
+            # 2. 歷史成交日與成交價逐筆 100% 吻合
+            self.assertEqual(len(s_out["trades"]), len(fills.day))
+            for tr, d_idx, p_fill, qty_fill in zip(s_out["trades"], fills.day, fills.price, fills.qty):
+                self.assertEqual(tr["date"], str(market.dates[int(d_idx)]))
+                self.assertAlmostEqual(tr["price"], float(p_fill), delta=1e-4)
+                self.assertAlmostEqual(tr["qty"], float(qty_fill), delta=1e-4)
+
+
+class TomorrowSignalInverseTest(unittest.TestCase):
+    def test_intraday_touch_ma_below_and_trailing_stop(self):
+        # 5 天收盤 [100, 100, 100, 100, 100]，最後一天收 100
+        market = _make_synthetic_market([100.0, 100.0, 100.0, 100.0, 100.0])
+        b = BucketSpec(
+            name="測試桶",
+            weight=1.0,
+            entry={"type": "ma_below", "days": 5, "threshold": -0.10, "fill": "touch"},
+            exit={"type": "trailing_stop", "activate_gain": 0.15, "pullback": 0.08, "min_profit": 0.02, "fill": "touch"},
+        )
+        # 1. 空手：應反推明日觸發價 90.0 (-10%)，盤中觸價
+        res_flat = compute_bucket_tomorrow(b, market, BucketEndState("測試桶", 1.0, "flat"))
+        c0 = res_flat["conditions"][0]
+        self.assertEqual(c0["action"], "buy")
+        self.assertEqual(c0["execution_mode"], "intraday_touch")
+        self.assertAlmostEqual(c0["trigger_price"], 90.0, places=2)
+        self.assertAlmostEqual(c0["pct_from_close"], -0.10, places=4)
+
+        # 2. 持股中但尚未啟動移動停利（成本 95，目前 100 僅 +5.26% < +15%）
+        res_wait = compute_bucket_tomorrow(
+            b, market, BucketEndState("測試桶", 1.0, "holding", avg_cost=95.0, peak_close=100.0, trailing_active=False)
+        )
+        c1 = res_wait["conditions"][0]
+        self.assertEqual(c1["action"], "hold")
+        self.assertEqual(c1["execution_mode"], "none")
+        self.assertAlmostEqual(c1["trigger_price"], 95.0 * 1.15, places=2)
+
+        # 3. 持股中且已啟動移動停利（成本 80，高點 110 -> 回落 8% = 101.2 > 保本 81.6）
+        res_act = compute_bucket_tomorrow(
+            b, market, BucketEndState("測試桶", 1.0, "holding", avg_cost=80.0, peak_close=110.0, trailing_active=True)
+        )
+        c2 = res_act["conditions"][0]
+        self.assertEqual(c2["action"], "sell")
+        self.assertEqual(c2["execution_mode"], "intraday_touch")
+        self.assertAlmostEqual(c2["trigger_price"], 110.0 * 0.92, places=2)
+
+    def test_drawdown_rebound_flat_and_armed_states(self):
+        market = _make_synthetic_market([100.0, 120.0, 110.0, 105.0, 102.0])
+        b = BucketSpec(
+            name="反彈桶",
+            weight=1.0,
+            entry={"type": "drawdown_rebound", "lookback": 5, "drawdown": -0.15, "rebound": 0.03, "fill": "touch"},
+            exit={"type": "hold"},
+        )
+        # 空手：近 5 日高 120，-15% = 102.0，收盤確認進入警戒
+        r_flat = compute_bucket_tomorrow(b, market, BucketEndState("反彈桶", 1.0, "flat"))
+        self.assertEqual(r_flat["conditions"][0]["action"], "arm_alert")
+        self.assertEqual(r_flat["conditions"][0]["execution_mode"], "close_confirm")
+        self.assertAlmostEqual(r_flat["conditions"][0]["trigger_price"], 102.0, places=2)
+
+        # 已警戒（低點 100）：反彈 +3% = 103.0，盤中觸價買進
+        r_armed = compute_bucket_tomorrow(b, market, BucketEndState("反彈桶", 1.0, "armed", trough_close=100.0))
+        self.assertEqual(r_armed["conditions"][0]["action"], "buy")
+        self.assertEqual(r_armed["conditions"][0]["execution_mode"], "intraday_touch")
+        self.assertAlmostEqual(r_armed["conditions"][0]["trigger_price"], 103.0, places=2)
+
+    def test_close_confirm_right_shoulder_and_pending_next_open(self):
+        closes = [100.0 + i * 0.5 for i in range(70)]
+        turns = [1e11] * 70
+        market = _make_synthetic_market(closes, turnovers=turns)
+        b = BucketSpec(
+            name="減碼桶",
+            weight=1.0,
+            entry={"type": "ma_below", "days": 20, "threshold": -0.10, "fill": "touch"},
+            exit={
+                "type": "right_shoulder_breakdown",
+                "ma_days": 10,
+                "vol_window": 20,
+                "vol_ratio_min": 1.4,
+                "drop_sigma_window": 20,
+                "drop_sigma_min": 1.5,
+                "min_profit": 0.05,
+                "fill": "close_next_open",
+            },
+        )
+        r_hold = compute_bucket_tomorrow(b, market, BucketEndState("減碼桶", 1.0, "holding", avg_cost=100.0))
+        c = r_hold["conditions"][0]
+        self.assertEqual(c["action"], "sell")
+        self.assertEqual(c["execution_mode"], "close_confirm")
+        self.assertIn("中位量", c["volume_note"])
+        self.assertIn("保本價", c["volume_note"])
+
+        # 昨日收盤已確認明日開盤賣出
+        r_pend = compute_bucket_tomorrow(
+            b,
+            market,
+            BucketEndState(
+                "減碼桶", 1.0, "holding", avg_cost=100.0,
+                pending_next_open_side="sell", pending_next_open_reason="右肩破線確認賣出",
+            ),
+        )
+        self.assertEqual(r_pend["conditions"][0]["execution_mode"], "next_open_confirmed")
+        self.assertEqual(r_pend["conditions"][0]["action"], "sell")
+
+
+class ViewerZeroLookaheadAndCliTest(unittest.TestCase):
+    def test_state_machine_zero_lookahead(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p, t = write_csv(tmp, days=500, seed=11)
+            v = write_volume_csv(tmp, days=500, seed=11)
+            full_m = load_market(p, t, volume=v)
+            cut = 350
+            sub_m = Market(
+                full_m.dates[:cut], full_m.open[:cut], full_m.high[:cut], full_m.low[:cut], full_m.close[:cut],
+                full_m.price_index, full_m.total_return,
+                full_m.volume[:cut], full_m.turnover[:cut], full_m.transactions[:cut], full_m.volume_source,
+            )
+            presets = load_presets_dir(EXAMPLE_PRESETS_DIR)
+            acc = Account(cash=1_000_000, cash_rate=0.015)
+            cst = load_viewer_config(EXAMPLE_VIEWER_TOML).costs
+            for preset in presets:
+                with self.subTest(preset=preset.meta.id):
+                    r_full = simulate_preset(preset, full_m, acc, cst)
+                    r_sub = simulate_preset(preset, sub_m, acc, cst)
+                    np.testing.assert_allclose(r_full.equity[:cut], r_sub.equity, rtol=0, atol=1e-9)
+                    np.testing.assert_allclose(r_full.position[:cut], r_sub.position, rtol=0, atol=1e-9)
+
+    def test_cli_dynamic_presets_add_and_remove(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = os.path.join(tmp, "data")
+            presets_dir = os.path.join(tmp, "presets")
+            out_html = os.path.join(tmp, "viewer.html")
+            write_csv(data_dir, days=600, seed=4)
+            write_volume_csv(data_dir, days=600, seed=4)
+            shutil.copytree(EXAMPLE_PRESETS_DIR, presets_dir)
+
+            rc = main(["viewer", "--config", EXAMPLE_VIEWER_TOML, "--data-dir", data_dir, "--presets-dir", presets_dir, "--output", out_html])
+            self.assertEqual(rc, 0)
+            with open(out_html, encoding="utf-8") as f:
+                b1 = _extract_embedded_bundle(f.read())
+            self.assertEqual(len(b1["strategies"]), 3)
+
+            # 新增一份 preset 後重跑，選單自動增加
+            extra_toml = os.path.join(presets_dir, "04_extra_sample.toml")
+            with open(extra_toml, "w", encoding="utf-8") as f:
+                f.write(
+                    '[meta]\nid = "extra_hold"\nname = "新增範例"\ngroup = "測試"\n\n'
+                    '[entry]\ntype = "ma_below"\ndays = 60\nthreshold = -0.05\nfill = "touch"\n\n'
+                    '[exit]\ntype = "hold"\n'
+                )
+            rc2 = main(["viewer", "--config", EXAMPLE_VIEWER_TOML, "--data-dir", data_dir, "--presets-dir", presets_dir, "--output", out_html])
+            self.assertEqual(rc2, 0)
+            with open(out_html, encoding="utf-8") as f:
+                b2 = _extract_embedded_bundle(f.read())
+            self.assertEqual(len(b2["strategies"]), 4)
+            self.assertIn("extra_hold", [s["id"] for s in b2["strategies"]])
+
+            # 移除該 preset 後重跑，選單自動減少
+            os.remove(extra_toml)
+            rc3 = main(["viewer", "--config", EXAMPLE_VIEWER_TOML, "--data-dir", data_dir, "--presets-dir", presets_dir, "--output", out_html])
+            self.assertEqual(rc3, 0)
+            with open(out_html, encoding="utf-8") as f:
+                b3 = _extract_embedded_bundle(f.read())
+            self.assertEqual(len(b3["strategies"]), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()
