@@ -533,7 +533,7 @@ table.trades tbody tr.selected { background: var(--row-sel); }
       <div class="sub-tabs">
         <div class="btn-group" id="sub-tab-buttons">
           <button data-tab="equity" class="active">淨值與超額</button>
-          <button data-tab="position">持股水位</button>
+          <button data-tab="position">槓桿水位</button>
           <button data-tab="indicator">副圖指標</button>
         </div>
         <span id="sub-legend" style="font-size:12px;color:var(--muted);"></span>
@@ -704,9 +704,13 @@ table.trades tbody tr.selected { background: var(--row-sel); }
   }
   function activePosAt(i) {
     const s = curStrat();
-    if (!isReplayMode()) return s.position[i];
+    if (!isReplayMode()) {
+      const arr = s.effective_leverage || s.position;
+      return arr[i];
+    }
     const ri = i - s.replay.as_of_index;
-    return (ri >= 0 && ri < s.replay.position.length) ? s.replay.position[ri] : null;
+    const arr = s.replay.effective_leverage || s.replay.position;
+    return (ri >= 0 && ri < arr.length) ? arr[ri] : null;
   }
 
   function initHeader() {
@@ -928,7 +932,7 @@ table.trades tbody tr.selected { background: var(--row-sel); }
       { k: "期間新資金注入", v: fmtNum(rep.total_injected, 0) },
       { k: "最新總資產", v: fmtNum(tm.total_nav, 0) },
       { k: "持股市值 / 現金", v: `${fmtNum(tm.total_market_value, 0)} / ${fmtNum(tm.total_cash, 0)}` },
-      { k: "總持股水位 / 實質曝險", v: `${fmtPct(tm.current_position, 1, false)} / ${fmtNum(tm.effective_leverage, 2)}×` },
+      { k: "總槓桿水位（正 2 算 2 倍）", v: `${fmtPct(tm.effective_leverage ?? tm.current_position, 1, false)} (${fmtNum(tm.effective_leverage ?? tm.current_position, 2)}×)` },
     ];
     $("replay-summary-grid").innerHTML = stats.map((st) => `
       <div class="replay-stat">
@@ -1070,7 +1074,7 @@ table.trades tbody tr.selected { background: var(--row-sel); }
     const statusBadge = totalReachable > 0
       ? ` <span class="badge badge-red">明日可觸發 ${totalReachable} 筆（±10% 內）</span>`
       : ` <span class="badge badge-gray">明日無須掛單（±10% 內無觸發）</span>`;
-    $("tomorrow-heading").innerHTML = `${esc(modeTag)}明日觸發條件與預估下單金額（基準收盤 ${esc(tm.as_of_date)}：${fmtNum(tm.last_close)}｜持股 ${fmtPct(tm.current_position, 1, false)}${esc(levTxt)}）${statusBadge}`;
+    $("tomorrow-heading").innerHTML = `${esc(modeTag)}明日觸發條件與預估下單金額（基準收盤 ${esc(tm.as_of_date)}：${fmtNum(tm.last_close)}｜槓桿水位 ${fmtPct(tm.effective_leverage ?? tm.current_position, 1, false)}${esc(levTxt)}）${statusBadge}`;
     $("tomorrow-grid").innerHTML = cardsHtml;
     $("tomorrow-far-wrap").innerHTML = totalFar > 0
       ? `<details class="far-details">
@@ -1478,15 +1482,23 @@ table.trades tbody tr.selected { background: var(--row-sel); }
       }
       parts.push(`<path d="${buildPolylineSegments(sNorm, sIdx, eIdx, xOf, yOf)}" fill="none" stroke="${tc.stratLine}" stroke-width="1.9"/>`);
     } else if (state.subTab === "position") {
-      // 空心折線（fill="none"，不填滿色塊）
-      $("sub-legend").innerHTML = `<span style="color:#0f766e;font-weight:700;">— 總持股水位（空心折線，0%–100%）</span>`;
-      const yOf = (v) => PAD.t + (1 - v) * ph;
-      [0, 0.25, 0.5, 0.75, 1.0].forEach((tv) => {
-        const y = yOf(tv);
-        parts.push(`<line x1="${PAD.l}" y1="${y.toFixed(1)}" x2="${W - PAD.r}" y2="${y.toFixed(1)}" stroke="${tc.grid}"/>`);
-        parts.push(`<text x="${PAD.l - 6}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="${tc.axis}" font-family="var(--mono)">${(tv * 100).toFixed(0)}%</text>`);
-      });
+      // 空心折線（fill="none"，正 2 持倉以 2 倍曝險計）
       const posSeries = Array.from({ length: N }, (_, idx) => activePosAt(idx));
+      let maxObs = 1.0;
+      for (let i = sIdx; i <= eIdx; i++) {
+        const v = posSeries[i];
+        if (v != null && isFinite(v) && v > maxObs) maxObs = v;
+      }
+      const maxLev = Math.max(1.0, Math.ceil(maxObs * 4) / 4);
+      $("sub-legend").innerHTML = `<span style="color:#0f766e;font-weight:700;">— 總槓桿水位（空心折線，正 2 以 2 倍曝險計，0%–${(maxLev * 100).toFixed(0)}%）</span>`;
+      const yOf = (v) => PAD.t + (1 - v / maxLev) * ph;
+      const tickStep = maxLev <= 1.25 ? 0.25 : 0.5;
+      for (let tv = 0; tv <= maxLev + 1e-6; tv += tickStep) {
+        const y = yOf(tv);
+        const isBase = Math.abs(tv - 1.0) < 1e-6 && maxLev > 1.0;
+        parts.push(`<line x1="${PAD.l}" y1="${y.toFixed(1)}" x2="${W - PAD.r}" y2="${y.toFixed(1)}" stroke="${isBase ? tc.axis : tc.grid}"${isBase ? ' stroke-dasharray="4,3" opacity="0.65"' : ""}/>`);
+        parts.push(`<text x="${PAD.l - 6}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="${tc.axis}" font-family="var(--mono)">${(tv * 100).toFixed(0)}%</text>`);
+      }
       parts.push(`<path d="${buildPolylineSegments(posSeries, sIdx, eIdx, xOf, yOf)}" fill="none" stroke="#0f766e" stroke-width="1.8"/>`);
     } else {
       const subs = s.sub_indicators || [];
