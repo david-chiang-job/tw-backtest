@@ -47,6 +47,7 @@ class ReplayResult:
     metrics: dict
     rebalance_stats: dict
     baseline: dict | None = None
+    baseline_1x: dict | None = None
 
 
 def run_matched_baseline_series(
@@ -334,8 +335,10 @@ def simulate_preset_replay(
     replay_dates = market.dates[as_of_raw_idx:]
     init_cap = float(extra["initial_total"])
     base_acc = Account(cash=init_cap if init_cap > 0.0 else acc.cash, cash_rate=acc.cash_rate)
+    from .viewer_engine import run_baseline_series
     b_eq, b_metrics, b_exp = run_matched_baseline_series(preset, market, base_acc, cst, start_idx=as_of_raw_idx)
-    b_label = f"同曝險 {b_exp:.2f}× All-in" if abs(b_exp - 1.0) > 1e-4 else "開場 All-in"
+    b_label = f"同曝險 {b_exp:.2f}× All-in" if abs(b_exp - 1.0) > 1e-4 else "1× 不曝險 All-in"
+    b1_eq, b1_metrics = run_baseline_series(market, base_acc, cst, start_idx=as_of_raw_idx)
     metrics = _compute_metrics(
         replay_dates,
         sim_res.equity,
@@ -371,6 +374,12 @@ def simulate_preset_replay(
             "label": b_label,
             "equity": [round(float(v), 2) if np.isfinite(v) else None for v in b_eq],
             "metrics": b_metrics,
+        },
+        baseline_1x={
+            "exposure": 1.0,
+            "label": "1× 不曝險 All-in",
+            "equity": [round(float(v), 2) if np.isfinite(v) else None for v in b1_eq],
+            "metrics": b1_metrics,
         },
     )
 

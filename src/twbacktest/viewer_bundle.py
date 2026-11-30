@@ -135,6 +135,7 @@ def build_viewer_bundle(
                     "metrics": rep.metrics,
                     "rebalance_stats": rep.rebalance_stats,
                     "baseline": rep.baseline,
+                    "baseline_1x": rep.baseline_1x,
                 }
 
         strat_entry = {
