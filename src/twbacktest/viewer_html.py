@@ -13,7 +13,7 @@ import os
 from .viewer_bundle import validate_viewer_bundle
 
 _HTML_TEMPLATE = r"""<!DOCTYPE html>
-<html lang="zh-Hant">
+<html lang="zh-Hant" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -22,15 +22,46 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 :root {
   --bg: #f8fafc;
   --card: #ffffff;
+  --chart-bg: #ffffff;
+  --surface: #fcfdff;
+  --surface-alt: #f8fafc;
+  --replay-bg: #f8fbff;
+  --hover: #f1f5f9;
+  --row-hover: #eff6ff;
+  --row-sel: #dbeafe;
   --border: #e2e8f0;
   --text: #0f172a;
+  --subtext: #334155;
   --muted: #64748b;
   --accent: #2563eb;
   --buy: #dc2626;
   --sell: #16a34a;
   --warn: #d97706;
+  --order-bg: #fef3c7;
+  --order-fg: #92400e;
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", sans-serif;
+}
+[data-theme="dark"] {
+  --bg: #0b1120;
+  --card: #111827;
+  --chart-bg: #0d1526;
+  --surface: #162032;
+  --surface-alt: #1e293b;
+  --replay-bg: #121d33;
+  --hover: #1e293b;
+  --row-hover: #1e293b;
+  --row-sel: #1e3a5f;
+  --border: #2b384e;
+  --text: #f1f5f9;
+  --subtext: #cbd5e1;
+  --muted: #94a3b8;
+  --accent: #60a5fa;
+  --buy: #f87171;
+  --sell: #4ade80;
+  --warn: #fbbf24;
+  --order-bg: #451a03;
+  --order-fg: #fde68a;
 }
 * { box-sizing: border-box; }
 body {
@@ -45,7 +76,7 @@ body {
   position: sticky;
   top: 0;
   z-index: 20;
-  background: #ffffff;
+  background: var(--card);
   border-bottom: 1px solid var(--border);
   padding: 12px 20px;
   display: flex;
@@ -81,14 +112,14 @@ select, button, input {
   font-size: 13px;
   border: 1px solid var(--border);
   border-radius: 6px;
-  background: #fff;
+  background: var(--card);
   color: var(--text);
   padding: 6px 10px;
 }
 select { min-width: 240px; font-weight: 600; cursor: pointer; }
 button { cursor: pointer; transition: background 0.15s, border-color 0.15s; }
-button:hover { background: #f1f5f9; border-color: #cbd5e1; }
-button.active { background: var(--text); color: #fff; border-color: var(--text); }
+button:hover { background: var(--hover); border-color: var(--muted); }
+button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
 .btn-group { display: inline-flex; }
 .btn-group button { border-radius: 0; margin-left: -1px; }
 .btn-group button:first-child { border-radius: 6px 0 0 6px; margin-left: 0; }
@@ -163,23 +194,28 @@ button.active { background: var(--text); color: #fff; border-color: var(--text);
 }
 .tomorrow-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
 }
+@media (max-width: 1024px) { .tomorrow-grid { grid-template-columns: 1fr; } }
 .bucket-card {
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 12px;
-  background: #fcfdff;
+  background: var(--surface);
 }
 .bucket-head {
   display: flex;
   justify-content: space-between;
-  align-items: center;
-  margin-bottom: 8px;
-  gap: 6px;
+  align-items: flex-start;
+  margin-bottom: 6px;
+  gap: 8px;
 }
-.bucket-name { font-weight: 700; font-size: 14px; }
+.bucket-name { font-weight: 700; font-size: 14px; display: inline-flex; align-items: flex-start; gap: 7px; min-width: 0; line-height: 1.35; }
+.bucket-name .bucket-dot { margin-top: 5px; }
+.bucket-title-text { word-break: break-word; }
+.bucket-meta-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-bottom: 8px; }
+.bucket-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; vertical-align: middle; }
 .bucket-cost { font-size: 12px; color: var(--muted); font-family: var(--mono); margin-bottom: 8px; }
 .cond-item {
   border-top: 1px dashed var(--border);
@@ -207,7 +243,7 @@ button.active { background: var(--text); color: #fff; border-color: var(--text);
 }
 .cond-live.hit { background: #fee2e2; color: #b91c1c; }
 .cond-live.near { background: #e0f2fe; color: #0369a1; }
-.cond-summary { font-size: 12px; color: #334155; }
+.cond-summary { font-size: 12px; color: var(--subtext); }
 .cond-note { font-size: 11px; color: var(--muted); margin-top: 2px; }
 .kpi-grid {
   display: grid;
@@ -218,7 +254,7 @@ button.active { background: var(--text); color: #fff; border-color: var(--text);
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 10px 12px;
-  background: #fff;
+  background: var(--card);
 }
 .kpi .label { font-size: 12px; color: var(--muted); }
 .kpi .val {
@@ -281,7 +317,7 @@ button.active { background: var(--text); color: #fff; border-color: var(--text);
   width: 100%;
   height: auto;
   display: block;
-  background: #ffffff;
+  background: var(--chart-bg);
   border: 1px solid var(--border);
   border-radius: 8px;
   cursor: crosshair;
@@ -336,29 +372,64 @@ table.trades th {
 }
 table.trades td {
   padding: 6px 6px;
-  border-bottom: 1px solid #f1f5f9;
+  border-bottom: 1px solid var(--border);
 }
 table.trades td:nth-child(1), table.trades td:nth-child(2) { white-space: nowrap; }
 table.trades tbody tr { cursor: pointer; }
-table.trades tbody tr:hover { background: #eff6ff; }
-table.trades tbody tr.selected { background: #dbeafe; }
+table.trades tbody tr:hover { background: var(--row-hover); }
+table.trades tbody tr.selected { background: var(--row-sel); }
 .footer-note {
   font-size: 11px;
   color: var(--muted);
   text-align: right;
   font-family: var(--mono);
 }
-  .replay-card { border-left: 4px solid var(--accent); background: #f8fbff; }
+  .replay-card { border-left: 4px solid var(--accent); background: var(--replay-bg); }
   .replay-summary-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 10px; }
   .replay-stat { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
   .replay-stat .k { font-size: 11px; color: var(--muted); }
   .replay-stat .v { font-family: var(--mono); font-size: 15px; font-weight: 700; margin-top: 2px; }
   .snapshot-table { width: 100%; border-collapse: collapse; font-size: 12px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
   .snapshot-table th, .snapshot-table td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left; }
-  .snapshot-table th { background: #f8fafc; color: var(--muted); font-weight: 600; }
+  .snapshot-table th { background: var(--surface-alt); color: var(--muted); font-weight: 600; }
   .snapshot-table td.num, .snapshot-table th.num { text-align: right; font-family: var(--mono); }
-  .order-amt { display: inline-block; font-family: var(--mono); font-size: 12px; font-weight: 700; padding: 2px 7px; border-radius: 6px; background: #fef3c7; color: #92400e; }
-  .bucket-holdings { font-family: var(--mono); font-size: 12px; color: #334155; }
+  .order-amt { display: inline-block; font-family: var(--mono); font-size: 12px; font-weight: 700; padding: 2px 7px; border-radius: 6px; background: var(--order-bg); color: var(--order-fg); }
+  .bucket-holdings { font-family: var(--mono); font-size: 12px; color: var(--subtext); }
+
+[data-theme="dark"] .badge-gray { background: #1e293b; color: #cbd5e1; }
+[data-theme="dark"] .badge-blue { background: #1e3a5f; color: #93c5fd; }
+[data-theme="dark"] .badge-green { background: #064e3b; color: #6ee7b7; }
+[data-theme="dark"] .badge-red { background: #7f1d1d; color: #fca5a5; }
+[data-theme="dark"] .badge-amber { background: #78350f; color: #fde68a; }
+[data-theme="dark"] .legend-pill { background: var(--surface-alt); border-color: var(--border); color: var(--text); }
+[data-theme="dark"] .svg-wrap { background: var(--card); border-color: var(--border); }
+[data-theme="dark"] table.trades th { background: var(--surface-alt); }
+.desc-lines { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.desc-line { font-size: 13px; color: var(--subtext); line-height: 1.6; padding: 4px 10px; border-radius: 6px; background: var(--surface-alt); }
+.desc-line.layered { border-left: 3.5px solid var(--accent); display: flex; align-items: flex-start; gap: 7px; }
+.desc-line.layered .bucket-dot { margin-top: 6px; }
+.cond-summary { font-size: 12px; color: var(--subtext); line-height: 1.6; }
+.cond-note { font-size: 11px; color: var(--muted); margin-top: 4px; line-height: 1.55; }
+.perf-compare-wrap { display: flex; flex-direction: column; gap: 10px; }
+.perf-compare-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 900px) { .perf-compare-grid { grid-template-columns: 1fr; } }
+.perf-col { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
+.perf-col.primary { border: 2px solid var(--accent); background: var(--replay-bg); }
+.perf-col-head { display: flex; justify-content: space-between; align-items: center; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
+.perf-col-title { font-weight: 700; font-size: 14px; color: var(--text); }
+.perf-main-val { font-family: var(--mono); font-size: 24px; font-weight: 800; line-height: 1.15; }
+.perf-sub-val { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+.perf-rows { display: flex; flex-direction: column; gap: 5px; margin-top: 2px; }
+.perf-row { display: flex; justify-content: space-between; align-items: baseline; font-size: 12.5px; gap: 8px; }
+.perf-row .rk { color: var(--muted); }
+.perf-row .rv { font-family: var(--mono); font-weight: 700; color: var(--text); }
+.perf-row .rv.pos { color: var(--buy); }
+.perf-row .rv.neg { color: var(--sell); }
+.perf-stats-strip { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; display: flex; flex-wrap: wrap; gap: 14px 24px; align-items: center; font-size: 12.5px; }
+.perf-stat-item { display: flex; align-items: baseline; gap: 6px; }
+.perf-stat-item .sk { color: var(--muted); }
+.perf-stat-item .sv { font-family: var(--mono); font-weight: 700; color: var(--text); }
+.perf-stat-item .sh { font-size: 11.5px; color: var(--muted); }
 </style>
 </head>
 <body>
@@ -382,6 +453,7 @@ table.trades tbody tr.selected { background: #dbeafe; }
     </div>
     <button id="btn-reset">重設縮放</button>
     <button id="btn-export">匯出 SVG</button>
+    <button id="btn-theme" title="切換淺色／深色模式">🌙 深色</button>
   </div>
 </header>
 
@@ -434,7 +506,7 @@ table.trades tbody tr.selected { background: #dbeafe; }
     <div class="tomorrow-grid" id="tomorrow-grid"></div>
   </section>
 
-  <section class="kpi-grid" id="kpi-grid"></section>
+  <section class="perf-compare-wrap" id="kpi-grid"></section>
 
   <section class="workspace">
     <div class="card">
@@ -491,7 +563,9 @@ table.trades tbody tr.selected { background: #dbeafe; }
   "use strict";
   const BUNDLE = JSON.parse(document.getElementById("viewer-bundle").textContent);
   const N = BUNDLE.prices.dates.length;
+  const savedTheme = (() => { try { return localStorage.getItem("twbacktest_theme") || "dark"; } catch (_) { return "dark"; } })();
   const state = {
+    theme: savedTheme,
     stratIdx: 0,
     viewMode: "replay",
     viewStart: 0,
@@ -499,12 +573,14 @@ table.trades tbody tr.selected { background: #dbeafe; }
     scale: "linear",
     subTab: "equity",
     hiddenOverlays: new Set(),
+    hiddenBuckets: new Set(),
     intradayPrice: null,
     selectedTradeIdx: null,
     dragging: false,
     dragStartX: 0,
     dragStartView: [0, Math.max(0, N - 1)],
   };
+  document.documentElement.dataset.theme = state.theme;
 
   const $ = (id) => document.getElementById(id);
   const fmtNum = (v, d = 2) => (v == null || !isFinite(v)) ? "—" : Number(v).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -519,7 +595,85 @@ table.trades tbody tr.selected { background: #dbeafe; }
   };
   const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
 
+  const BUCKET_PALETTE_LIGHT = [
+    { primary: "#2563eb", sell: "#2563eb", cost: "#93c5fd" },  // 層1 寶藍
+    { primary: "#ea580c", sell: "#ea580c", cost: "#fdba74" },  // 層2 鮮橘
+    { primary: "#ca8a04", sell: "#ca8a04", cost: "#facc15" },  // 層3 金黃（無綠色）
+    { primary: "#e11d48", sell: "#e11d48", cost: "#fda4af" },
+    { primary: "#4f46e5", sell: "#4f46e5", cost: "#a5b4fc" },
+    { primary: "#0891b2", sell: "#0891b2", cost: "#67e8f9" },
+  ];
+  const BUCKET_PALETTE_DARK = [
+    { primary: "#38bdf8", sell: "#38bdf8", cost: "#7dd3fc" },  // 層1 亮天藍
+    { primary: "#fb923c", sell: "#fb923c", cost: "#fdba74" },  // 層2 亮琥珀橘
+    { primary: "#fde047", sell: "#fde047", cost: "#fef08a" },  // 層3 亮金黃（黑底超高對比）
+    { primary: "#fb7185", sell: "#fb7185", cost: "#fda4af" },
+    { primary: "#a5b4fc", sell: "#a5b4fc", cost: "#c7d2fe" },
+    { primary: "#22d3ee", sell: "#22d3ee", cost: "#67e8f9" },
+  ];
+  function isDark() { return state.theme === "dark"; }
+  function themeColors() {
+    return isDark()
+      ? { bg: "#0d1526", grid: "#1e293b", vgrid: "#162032", axis: "#94a3b8", close: "#f8fafc", markerBg: "#0f172a", markerEdge: "#0f172a", shade: "#60a5fa", shadeOp: "0.10", stratLine: "#60a5fa", b1xLine: "#94a3b8", bLevLine: "#fbbf24" }
+      : { bg: "#ffffff", grid: "#f1f5f9", vgrid: "#f8fafc", axis: "#64748b", close: "#111827", markerBg: "#ffffff", markerEdge: "#ffffff", shade: "#2563eb", shadeOp: "0.06", stratLine: "#2563eb", b1xLine: "#64748b", bLevLine: "#d97706" };
+  }
+  function activePalette() { return isDark() ? BUCKET_PALETTE_DARK : BUCKET_PALETTE_LIGHT; }
+  function splitClauses(text) {
+    if (!text) return [];
+    const raw = String(text).replace(/\r\n/g, "\n").split("\n");
+    const out = [];
+    raw.forEach((line) => {
+      const segs = line.split(/(?<=[。；])/);
+      segs.forEach((seg) => {
+        const s = seg.trim();
+        if (s) out.push(s);
+      });
+    });
+    return out;
+  }
+  function formatLinesHtml(text) {
+    return splitClauses(text).map((s) => esc(s)).join("<br>");
+  }
+
   function curStrat() { return BUNDLE.strategies[state.stratIdx]; }
+  function bucketNamesOrder() {
+    const s = curStrat();
+    const names = [];
+    const seen = new Set();
+    const add = (n) => { if (n && !seen.has(n)) { seen.add(n); names.push(n); } };
+    const tm = s && s.tomorrow_signals && s.tomorrow_signals.buckets ? s.tomorrow_signals.buckets : [];
+    tm.forEach((b) => add(b.bucket));
+    (s && s.trades ? s.trades : []).forEach((t) => add(t.bucket));
+    return names;
+  }
+  function bucketStyle(name) {
+    const names = bucketNamesOrder();
+    const idx = names.indexOf(name);
+    const pal = activePalette();
+    return pal[(idx >= 0 ? idx : 0) % pal.length];
+  }
+  function overlayColor(ol) {
+    let pal = null;
+    if (ol.bucket) {
+      pal = bucketStyle(ol.bucket);
+    } else if (ol.id) {
+      const m = ol.id.match(/^b(\d+)_/);
+      if (m) {
+        const p = activePalette();
+        pal = p[Number(m[1]) % p.length];
+      }
+    }
+    if (pal) {
+      if (ol.id && ol.id.endsWith("_sell")) return pal.sell;
+      if (ol.id && ol.id.endsWith("_cost")) return pal.cost;
+      return pal.primary;
+    }
+    return ol.color;
+  }
+  function overlayStyle(ol) {
+    if (ol.id && ol.id.endsWith("_sell")) return "dashdot";
+    return ol.style;
+  }
   function hasReplay() { const s = curStrat(); return !!(s && s.replay); }
   function isReplayMode() { return hasReplay() && state.viewMode === "replay"; }
   function activeTomorrow() { const s = curStrat(); return isReplayMode() ? s.replay.tomorrow_signals : s.tomorrow_signals; }
@@ -578,6 +732,7 @@ table.trades tbody tr.selected { background: #dbeafe; }
     sel.addEventListener("change", () => {
       state.stratIdx = Number(sel.value);
       state.hiddenOverlays.clear();
+      state.hiddenBuckets.clear();
       state.selectedTradeIdx = null;
       if (hasReplay() && state.viewMode === "replay") {
         const rep = curStrat().replay;
@@ -684,18 +839,53 @@ table.trades tbody tr.selected { background: #dbeafe; }
     });
 
     $("btn-export").addEventListener("click", exportSvg);
+    const btnTheme = $("btn-theme");
+    const syncThemeBtn = () => { if (btnTheme) btnTheme.textContent = isDark() ? "☀️ 淺色" : "🌙 深色"; };
+    syncThemeBtn();
+    if (btnTheme) {
+      btnTheme.addEventListener("click", () => {
+        state.theme = isDark() ? "light" : "dark";
+        document.documentElement.dataset.theme = state.theme;
+        try { localStorage.setItem("twbacktest_theme", state.theme); } catch (_) {}
+        syncThemeBtn();
+        renderAll();
+      });
+    }
+  }
+
+  function matchLayerColor(line) {
+    const names = bucketNamesOrder();
+    const pal = activePalette();
+    for (let i = 0; i < names.length; i++) {
+      const m = line.match(/^層\s*(\d+)/);
+      if (m && Number(m[1]) - 1 === i) return pal[i % pal.length].primary;
+      const prefix = names[i].split("(")[0].trim();
+      if (prefix && line.startsWith(prefix)) return pal[i % pal.length].primary;
+    }
+    return null;
   }
 
   function renderBanner() {
     const s = curStrat();
     const statusCls = s.status === "active" ? "badge-green" : "badge-gray";
+    const rawLines = String(s.description || "").replace(/\r\n/g, "\n").split("\n").map((x) => x.trim()).filter(Boolean);
+    const descHtml = rawLines.length
+      ? rawLines.map((ln) => {
+          const col = matchLayerColor(ln);
+          const bodyHtml = formatLinesHtml(ln);
+          if (col) {
+            return `<div class="desc-line layered" style="border-left-color:${col};"><span class="bucket-dot" style="background:${col};"></span><div>${bodyHtml}</div></div>`;
+          }
+          return `<div class="desc-line">${bodyHtml}</div>`;
+        }).join("")
+      : `<div class="desc-line">—</div>`;
     $("strategy-banner").innerHTML = `
       <div class="title-row">
         <strong>${esc(s.name)}</strong>
         <span class="badge badge-blue">${esc(s.group)}</span>
         <span class="badge ${statusCls}">${esc(s.status)}</span>
       </div>
-      <div class="desc">${esc(s.description || "—")}</div>
+      <div class="desc-lines">${descHtml}</div>
     `;
   }
 
@@ -717,7 +907,7 @@ table.trades tbody tr.selected { background: #dbeafe; }
     $("replay-heading").textContent = `基準日現況與重播快照（${rep.as_of_date_aligned} → ${BUNDLE.meta.end_date}）`;
     const modeLabel = rep.mode === "simple" ? "簡易總額自動歸桶" : "進階逐桶指定";
     const cfCount = (rep.cashflow_events || []).length;
-    $("replay-sub").textContent = `模式：${modeLabel}${shiftTxt} ｜ 重播天數：${rep.dates.length} 交易日 ｜ 期間現金流：${cfCount} 筆（合計 ${fmtNum(rep.total_injected, 0)}）`;
+    $("replay-sub").innerHTML = `模式：${esc(modeLabel)}${esc(shiftTxt)}<br>重播天數：${rep.dates.length} 交易日 ｜ 期間現金流：${cfCount} 筆（合計 ${fmtNum(rep.total_injected, 0)}）`;
 
     const tm = rep.tomorrow_signals;
     const stats = [
@@ -742,7 +932,7 @@ table.trades tbody tr.selected { background: #dbeafe; }
       const urCls = b.unrealized_return == null ? "" : (b.unrealized_return >= 0 ? "pos" : "neg");
       return `
         <tr>
-          <td><strong>${esc(b.bucket)}</strong>${symTag}${levTag}${assumeTag}</td>
+          <td><span class="bucket-dot" style="background:${bucketStyle(b.bucket).primary};margin-right:6px;"></span><strong>${esc(b.bucket)}</strong>${symTag}${levTag}${assumeTag}</td>
           <td>${esc(b.state_label)}</td>
           <td class="num">${(b.target_weight * 100).toFixed(0)}% / ${(b.actual_weight * 100).toFixed(1)}%</td>
           <td class="num">${fmtNum(b.market_value, 0)}</td>
@@ -795,7 +985,7 @@ table.trades tbody tr.selected { background: #dbeafe; }
             } else if (c.standby_cash != null && c.standby_cash > 0 && c.action === "arm_alert") {
               amtHtml = `<span class="order-amt">待命現金 ${fmtNum(c.standby_cash, 0)}</span>`;
             }
-            const noteLine = c.volume_note ? `<div class="cond-note">附加門檻：${esc(c.volume_note)}</div>` : "";
+            const noteLine = c.volume_note ? `<div class="cond-note">附加門檻：${formatLinesHtml(c.volume_note)}</div>` : "";
             return `
               <div class="cond-item">
                 <div class="cond-top">
@@ -805,18 +995,22 @@ table.trades tbody tr.selected { background: #dbeafe; }
                   ${amtHtml}
                   ${liveHtml}
                 </div>
-                <div class="cond-summary">${esc(c.summary)}</div>
+                <div class="cond-summary">${formatLinesHtml(c.summary)}</div>
                 ${noteLine}
               </div>
             `;
           }).join("")
         : `<div class="cond-item cond-summary">目前無待觸發條件。</div>`;
 
+      const bCol = bucketStyle(b.bucket).primary;
       return `
-        <div class="bucket-card">
+        <div class="bucket-card" style="border-left:4px solid ${bCol};">
           <div class="bucket-head">
-            <span class="bucket-name">${esc(b.bucket)} <span class="badge badge-gray">${(b.weight * 100).toFixed(0)}%</span>${symTag}${levTag}</span>
-            <span class="badge ${stCls}">${esc(b.state_label)}</span>
+            <span class="bucket-name"><span class="bucket-dot" style="background:${bCol};"></span><span class="bucket-title-text">${esc(b.bucket)}</span></span>
+            <span class="badge ${stCls}" style="flex-shrink:0;">${esc(b.state_label)}</span>
+          </div>
+          <div class="bucket-meta-badges">
+            <span class="badge badge-gray">${(b.weight * 100).toFixed(0)}%</span>${symTag}${levTag}
           </div>
           ${holdLine}
           ${costLine}
@@ -836,7 +1030,19 @@ table.trades tbody tr.selected { background: #dbeafe; }
     }
     return {
       exposure: 1.0,
-      label: "開場 All-in",
+      label: "1× 不曝險 All-in",
+      equity: BUNDLE.baseline.equity,
+      metrics: BUNDLE.baseline.metrics,
+    };
+  }
+  function activeBaseline1x() {
+    const s = curStrat();
+    if (isReplayMode() && s.replay && s.replay.baseline_1x) {
+      return s.replay.baseline_1x;
+    }
+    return {
+      exposure: 1.0,
+      label: "1× 不曝險 All-in",
       equity: BUNDLE.baseline.equity,
       metrics: BUNDLE.baseline.metrics,
     };
@@ -850,26 +1056,71 @@ table.trades tbody tr.selected { background: #dbeafe; }
     const bl = activeBaseline();
     return bl.equity[viewIdx];
   }
+  function activeBaseline1xEquityAt(viewIdx) {
+    const s = curStrat();
+    if (isReplayMode() && s.replay && s.replay.baseline_1x) {
+      const off = viewIdx - s.replay.as_of_index;
+      return (off >= 0 && off < s.replay.baseline_1x.equity.length) ? s.replay.baseline_1x.equity[off] : null;
+    }
+    return BUNDLE.baseline.equity[viewIdx];
+  }
   function renderKpis() {
-    const m = isReplayMode() ? curStrat().replay.metrics : curStrat().metrics;
-    const bl = activeBaseline();
-    const bm = bl.metrics;
-    const exCls = m.excess_total_pp >= 0 ? "pos" : "neg";
-    const cards = [
-      { label: "策略總報酬 / 倍數", val: `${fmtPct(m.total_return)}`, sub: `${fmtNum(m.multiple, 3)}× ｜ 終值 ${fmtNum(m.final_nav, 0)}`, cls: m.total_return >= 0 ? "pos" : "neg" },
-      { label: `${bl.label} 基準`, val: `${fmtPct(bm.total_return)}`, sub: `${fmtNum(bm.multiple, 3)}× ｜ 終值 ${fmtNum(bm.final_nav, 0)}`, cls: "" },
-      { label: `相對 ${bl.label} 超額`, val: fmtPP(m.excess_total_pp), sub: `年化超額 ${fmtPP(m.excess_cagr_pp)}`, cls: exCls },
-      { label: "年化報酬 CAGR", val: fmtPct(m.cagr), sub: `${bl.label} ${fmtPct(bm.cagr)}`, cls: "" },
-      { label: "最大回撤 MDD", val: `-${(m.max_drawdown * 100).toFixed(2)}%`, sub: `${bl.label} -${(m.baseline_max_drawdown * 100).toFixed(2)}%`, cls: "" },
-      { label: "交易次數與勝率", val: `${m.trade_count} 筆`, sub: `買 ${m.buy_count} / 賣 ${m.sell_count} ｜ 勝率 ${m.win_rate == null ? "—" : fmtPct(m.win_rate, 1, false)} ｜ 空手 ${fmtPct(m.flat_ratio, 1, false)}`, cls: "" },
-    ];
-    $("kpi-grid").innerHTML = cards.map((c) => `
-      <div class="kpi">
-        <div class="label">${c.label}</div>
-        <div class="val ${c.cls}">${c.val}</div>
-        <div class="sub">${c.sub}</div>
+    const s = curStrat();
+    const m = isReplayMode() ? s.replay.metrics : s.metrics;
+    const bl1x = activeBaseline1x();
+    const bm1x = bl1x.metrics;
+    const blLev = activeBaseline();
+    const bmLev = blLev.metrics;
+    const hasDistinctLev = Math.abs((blLev.exposure || 1) - 1) > 1e-4;
+    const totalDays = isReplayMode() ? s.replay.dates.length : N;
+    const flatDays = Math.round((m.flat_ratio || 0) * totalDays);
+
+    const ex1xTot = (m.total_return - bm1x.total_return) * 100;
+    const ex1xCagr = (m.cagr - bm1x.cagr) * 100;
+    const exLevTot = (m.total_return - bmLev.total_return) * 100;
+    const exLevCagr = (m.cagr - bmLev.cagr) * 100;
+
+    const levTitle = hasDistinctLev ? `${Number(blLev.exposure).toFixed(2)}× 同曝險 All-in` : "同曝險 All-in";
+    const colCard = (title, badge, met, isPrimary, extraRows) => `
+      <div class="perf-col ${isPrimary ? "primary" : ""}">
+        <div class="perf-col-head">
+          <span class="perf-col-title">${esc(title)}</span>
+          <span class="badge ${isPrimary ? "badge-blue" : "badge-gray"}">${esc(badge)}</span>
+        </div>
+        <div>
+          <div class="perf-main-val ${met.total_return >= 0 ? "pos" : "neg"}">${fmtPct(met.total_return)}</div>
+          <div class="perf-sub-val">${fmtNum(met.multiple, 3)}× ｜ 期末總值 ${fmtNum(met.final_nav, 0)}</div>
+        </div>
+        <div class="perf-rows">
+          <div class="perf-row"><span class="rk">年化報酬 CAGR</span><span class="rv">${fmtPct(met.cagr)}</span></div>
+          <div class="perf-row"><span class="rk">最大回撤 MDD</span><span class="rv">-${(met.max_drawdown * 100).toFixed(2)}%</span></div>
+          ${extraRows || ""}
+        </div>
       </div>
-    `).join("");
+    `;
+
+    const stratExtra = `
+      <div class="perf-row"><span class="rk">相對 1× 超額</span><span class="rv ${ex1xTot >= 0 ? "pos" : "neg"}">${fmtPP(ex1xTot)}（年化 ${fmtPP(ex1xCagr)}）</span></div>
+      ${hasDistinctLev ? `<div class="perf-row"><span class="rk">相對 ${Number(blLev.exposure).toFixed(2)}× 超額</span><span class="rv ${exLevTot >= 0 ? "pos" : "neg"}">${fmtPP(exLevTot)}（年化 ${fmtPP(exLevCagr)}）</span></div>` : ""}
+    `;
+    const b1xExtra = `<div class="perf-row"><span class="rk">與本策略差額</span><span class="rv">${fmtPP(-ex1xTot)}</span></div>`;
+    const bLevExtra = `<div class="perf-row"><span class="rk">與本策略差額</span><span class="rv">${fmtPP(-exLevTot)}</span></div>`;
+
+    const colsHtml = hasDistinctLev
+      ? colCard("1. 本策略", isReplayMode() ? "重播" : "全期", m, true, stratExtra)
+        + colCard("2. 1× 不曝險 All-in", "無槓桿基準", bm1x, false, b1xExtra)
+        + colCard(`3. ${levTitle}`, "同曝險基準", bmLev, false, bLevExtra)
+      : colCard("1. 本策略", isReplayMode() ? "重播" : "全期", m, true, stratExtra)
+        + colCard("2. 1× 不曝險 All-in", "無槓桿基準", bm1x, false, b1xExtra);
+
+    const stripHtml = `
+      <div class="perf-stats-strip">
+        <div class="perf-stat-item"><span class="sk">總交易筆數</span><span class="sv">${m.trade_count} 筆</span><span class="sh">（買 ${m.buy_count} ／ 賣 ${m.sell_count}）</span></div>
+        <div class="perf-stat-item"><span class="sk">已實現勝率</span><span class="sv">${m.win_rate == null ? "—" : fmtPct(m.win_rate, 1, false)}</span></div>
+        <div class="perf-stat-item" title="全組合 3 桶同時為 0% 持股、100% 現金的交易日佔比"><span class="sk">全倉 0 持股天數比</span><span class="sv">${fmtPct(m.flat_ratio, 1, false)}</span><span class="sh">（約 ${flatDays} ／ ${totalDays} 交易日完全未持股）</span></div>
+      </div>
+    `;
+    $("kpi-grid").innerHTML = `<div class="perf-compare-grid">${colsHtml}</div>${stripHtml}`;
   }
 
   function renderTradesTable() {
@@ -877,16 +1128,17 @@ table.trades tbody tr.selected { background: #dbeafe; }
     $("trades-count").textContent = `${trs.length} 筆`;
     const tbody = $("trades-tbody");
     tbody.innerHTML = trs.map((t, idx) => {
-      const sideCls = t.side === "buy" ? "pos" : "neg";
-      const sideText = t.side === "buy" ? "▲ 買" : "▼ 賣";
+      const bPal = bucketStyle(t.bucket);
+      const sideCol = t.side === "buy" ? bPal.primary : bPal.sell;
+      const sideText = t.side === "buy" ? "▲ 買" : "▽ 賣";
       const retText = t.trade_return == null ? "—" : fmtPct(t.trade_return, 1);
       const retCls = t.trade_return == null ? "" : (t.trade_return >= 0 ? "pos" : "neg");
       const selCls = state.selectedTradeIdx === idx ? "selected" : "";
       return `
         <tr data-tidx="${idx}" class="${selCls}">
           <td>${esc(t.date)}</td>
-          <td class="${sideCls}" style="font-weight:700;">${sideText}</td>
-          <td style="font-family:var(--sans);">${esc(t.bucket)}</td>
+          <td style="font-weight:700;color:${sideCol};">${sideText}</td>
+          <td style="font-family:var(--sans);"><span class="bucket-dot" style="background:${bPal.primary};margin-right:5px;"></span>${esc(t.bucket)}</td>
           <td style="text-align:right;">${fmtNum(t.price)}</td>
           <td style="text-align:right;" class="${retCls}">${retText}</td>
         </tr>
@@ -914,14 +1166,32 @@ table.trades tbody tr.selected { background: #dbeafe; }
     const s = curStrat();
     const bar = $("legend-bar");
     const items = [
-      `<span class="legend-pill" style="cursor:default;"><span class="swatch" style="background:#111827;"></span>還原權值收盤</span>`,
+      `<span class="legend-pill" style="cursor:default;"><span class="swatch" style="background:${themeColors().close};"></span>還原權值收盤</span>`,
     ];
+    bucketNamesOrder().forEach((bName) => {
+      const pal = bucketStyle(bName);
+      const off = state.hiddenBuckets.has(bName) ? "off" : "";
+      const triSvg = `<svg width="22" height="11" viewBox="0 0 22 11" style="vertical-align:middle;"><polygon points="5,1 1,10 9,10" fill="${pal.primary}"/><polygon points="16,10 12,1 20,1" fill="${themeColors().markerBg}" stroke="${pal.sell}" stroke-width="1.8"/></svg>`;
+      items.push(`<span class="legend-pill ${off}" data-bname="${esc(bName)}" title="點擊切換顯示/隱藏此桶買賣點（實心▲買／空心▽賣）">${triSvg}${esc(bName)} 買/賣</span>`);
+    });
     s.overlay_lines.forEach((ol) => {
       const off = state.hiddenOverlays.has(ol.id) ? "off" : "";
-      items.push(`<span class="legend-pill ${off}" data-olid="${esc(ol.id)}"><span class="swatch" style="background:${esc(ol.color)};"></span>${esc(ol.name)}</span>`);
+      const st = overlayStyle(ol);
+      const dash = st === "dashdot" ? "6,2,2,2" : (st === "dashed" ? "4,3" : (st === "dotted" ? "2,2" : ""));
+      const lineSvg = `<svg width="18" height="8" viewBox="0 0 18 8" style="vertical-align:middle;"><line x1="0" y1="4" x2="18" y2="4" stroke="${esc(overlayColor(ol))}" stroke-width="2" ${dash ? `stroke-dasharray="${dash}"` : ""}/></svg>`;
+      items.push(`<span class="legend-pill ${off}" data-olid="${esc(ol.id)}">${lineSvg}${esc(ol.name)}</span>`);
     });
     bar.innerHTML = items.join("");
     bar.onclick = (e) => {
+      const bPill = e.target.closest("[data-bname]");
+      if (bPill) {
+        const bn = bPill.dataset.bname;
+        if (state.hiddenBuckets.has(bn)) state.hiddenBuckets.delete(bn);
+        else state.hiddenBuckets.add(bn);
+        renderLegend();
+        renderMainChart();
+        return;
+      }
       const pill = e.target.closest("[data-olid]");
       if (!pill) return;
       const id = pill.dataset.olid;
@@ -1016,13 +1286,14 @@ table.trades tbody tr.selected { background: #dbeafe; }
       yTicks = niceTicks(yMin, yMax, 5);
     }
 
+    const tc = themeColors();
     const parts = [];
     // Grid & Y labels
     yTicks.forEach((tv) => {
       const y = yOf(tv);
       if (y < PAD.t - 2 || y > H_MAIN - PAD.b + 2) return;
-      parts.push(`<line x1="${PAD.l}" y1="${y.toFixed(1)}" x2="${W - PAD.r}" y2="${y.toFixed(1)}" stroke="#f1f5f9" stroke-width="1"/>`);
-      parts.push(`<text x="${PAD.l - 6}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="#64748b" font-family="var(--mono)">${fmtNum(tv, 0)}</text>`);
+      parts.push(`<line x1="${PAD.l}" y1="${y.toFixed(1)}" x2="${W - PAD.r}" y2="${y.toFixed(1)}" stroke="${tc.grid}" stroke-width="1"/>`);
+      parts.push(`<text x="${PAD.l - 6}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="${tc.axis}" font-family="var(--mono)">${fmtNum(tv, 0)}</text>`);
     });
 
     // Holding position background shading (subtle)
@@ -1034,7 +1305,7 @@ table.trades tbody tr.selected { background: #dbeafe; }
       else if (!holding && segStart >= 0) {
         const x1 = xOf(segStart);
         const x2 = xOf(Math.min(eIdx, i - 1));
-        parts.push(`<rect x="${x1.toFixed(1)}" y="${PAD.t}" width="${Math.max(1.5, x2 - x1).toFixed(1)}" height="${ph}" fill="#2563eb" fill-opacity="0.06"/>`);
+        parts.push(`<rect x="${x1.toFixed(1)}" y="${PAD.t}" width="${Math.max(1.5, x2 - x1).toFixed(1)}" height="${ph}" fill="${tc.shade}" fill-opacity="${tc.shadeOp}"/>`);
         segStart = -1;
       }
     }
@@ -1044,8 +1315,8 @@ table.trades tbody tr.selected { background: #dbeafe; }
     for (let k = 0; k <= xCount; k++) {
       const idx = Math.round(sIdx + (k / xCount) * span);
       const x = xOf(idx);
-      parts.push(`<line x1="${x.toFixed(1)}" y1="${PAD.t}" x2="${x.toFixed(1)}" y2="${H_MAIN - PAD.b}" stroke="#f8fafc" stroke-width="1"/>`);
-      parts.push(`<text x="${x.toFixed(1)}" y="${H_MAIN - 8}" text-anchor="middle" font-size="11" fill="#64748b" font-family="var(--mono)">${BUNDLE.prices.dates[idx]}</text>`);
+      parts.push(`<line x1="${x.toFixed(1)}" y1="${PAD.t}" x2="${x.toFixed(1)}" y2="${H_MAIN - PAD.b}" stroke="${tc.vgrid}" stroke-width="1"/>`);
+      parts.push(`<text x="${x.toFixed(1)}" y="${H_MAIN - 8}" text-anchor="middle" font-size="11" fill="${tc.axis}" font-family="var(--mono)">${BUNDLE.prices.dates[idx]}</text>`);
     }
 
     // Overlay lines
@@ -1053,14 +1324,15 @@ table.trades tbody tr.selected { background: #dbeafe; }
       if (state.hiddenOverlays.has(ol.id)) return;
       const d = buildPolylineSegments(ol.values, sIdx, eIdx, xOf, yOf);
       if (!d) return;
-      const dash = ol.style === "dashed" ? 'stroke-dasharray="5,4"' : (ol.style === "dotted" ? 'stroke-dasharray="2,3"' : "");
-      parts.push(`<path d="${d}" fill="none" stroke="${esc(ol.color)}" stroke-width="1.3" ${dash} opacity="0.85"/>`);
+      const st = overlayStyle(ol);
+      const dash = st === "dashdot" ? 'stroke-dasharray="7,3,2,3"' : (st === "dashed" ? 'stroke-dasharray="5,4"' : (st === "dotted" ? 'stroke-dasharray="2,3"' : ""));
+      parts.push(`<path d="${d}" fill="none" stroke="${esc(overlayColor(ol))}" stroke-width="1.6" ${dash} opacity="0.9"/>`);
     });
 
     // Close price black line
     const closePath = buildPolylineSegments(closes, sIdx, eIdx, xOf, yOf);
     if (closePath) {
-      parts.push(`<path d="${closePath}" fill="none" stroke="#111827" stroke-width="1.6"/>`);
+      parts.push(`<path d="${closePath}" fill="none" stroke="${tc.close}" stroke-width="1.6"/>`);
     }
 
     if (isReplayMode()) {
@@ -1072,24 +1344,26 @@ table.trades tbody tr.selected { background: #dbeafe; }
       }
     }
 
-    // Trade markers
+    // Trade markers（依桶別上色：實心▲為買進、空心粗邊▽為賣出）
     activeTrades().forEach((t, idx) => {
       if (t.day_index < sIdx || t.day_index > eIdx) return;
+      if (state.hiddenBuckets.has(t.bucket)) return;
       const x = xOf(t.day_index);
       const y = yOf(t.price);
       const sel = state.selectedTradeIdx === idx;
+      const pal = bucketStyle(t.bucket);
       if (t.side === "buy") {
-        const r = sel ? 7 : 5;
-        parts.push(`<polygon points="${x.toFixed(1)},${(y - r).toFixed(1)} ${(x - r).toFixed(1)},${(y + r).toFixed(1)} ${(x + r).toFixed(1)},${(y + r).toFixed(1)}" fill="#dc2626" stroke="#fff" stroke-width="1"/>`);
+        const r = sel ? 7.5 : 5.5;
+        parts.push(`<polygon points="${x.toFixed(1)},${(y - r).toFixed(1)} ${(x - r).toFixed(1)},${(y + r).toFixed(1)} ${(x + r).toFixed(1)},${(y + r).toFixed(1)}" fill="${pal.primary}" stroke="${tc.markerEdge}" stroke-width="1.2"/>`);
       } else {
-        const r = sel ? 7 : 5;
-        parts.push(`<polygon points="${x.toFixed(1)},${(y + r).toFixed(1)} ${(x - r).toFixed(1)},${(y - r).toFixed(1)} ${(x + r).toFixed(1)},${(y - r).toFixed(1)}" fill="#16a34a" stroke="#fff" stroke-width="1"/>`);
+        const r = sel ? 7.5 : 5.5;
+        parts.push(`<polygon points="${x.toFixed(1)},${(y + r).toFixed(1)} ${(x - r).toFixed(1)},${(y - r).toFixed(1)} ${(x + r).toFixed(1)},${(y - r).toFixed(1)}" fill="${tc.markerBg}" stroke="${pal.sell}" stroke-width="2.2"/>`);
       }
     });
 
     // Crosshair placeholder
     parts.push(`<line id="main-cross-x" x1="0" y1="${PAD.t}" x2="0" y2="${H_MAIN - PAD.b}" stroke="#94a3b8" stroke-dasharray="3,3" stroke-width="1" visibility="hidden"/>`);
-    parts.push(`<circle id="main-cross-dot" cx="0" cy="0" r="3.5" fill="#111827" stroke="#fff" stroke-width="1.5" visibility="hidden"/>`);
+    parts.push(`<circle id="main-cross-dot" cx="0" cy="0" r="3.5" fill="${tc.close}" stroke="${tc.markerEdge}" stroke-width="1.5" visibility="hidden"/>`);
     svg.innerHTML = parts.join("");
   }
 
@@ -1104,28 +1378,29 @@ table.trades tbody tr.selected { background: #dbeafe; }
     const xOf = (i) => PAD.l + ((i - sIdx) / span) * pw;
     const parts = [];
 
+    const tc = themeColors();
     if (state.subTab === "equity") {
-      const modeLbl = isReplayMode() ? "重播淨值" : "策略淨值";
-      const bl = activeBaseline();
-      $("sub-legend").innerHTML = `<span style="color:#2563eb;font-weight:700;">— ${modeLbl}</span> ｜ <span style="color:#64748b;">--- ${esc(bl.label)} 基準</span>（視窗起點歸一 = 1.00×）`;
+      const modeLbl = isReplayMode() ? "本策略（重播）" : "本策略";
+      const blLev = activeBaseline();
+      const hasDistinctLev = Math.abs((blLev.exposure || 1) - 1) > 1e-4;
+      const levLeg = hasDistinctLev ? ` ｜ <span style="color:${tc.bLevLine};font-weight:600;">··· ${esc(blLev.label)}</span>` : "";
+      $("sub-legend").innerHTML = `<span style="color:${tc.stratLine};font-weight:700;">— ${modeLbl}</span> ｜ <span style="color:${tc.b1xLine};">--- 1× 不曝險 All-in</span>${levLeg}（視窗起點 = 1.00×）`;
       const eqArr = Array.from({ length: N }, (_, idx) => activeEquityAt(idx));
+      const b1Arr = Array.from({ length: N }, (_, idx) => activeBaseline1xEquityAt(idx));
       const blArr = Array.from({ length: N }, (_, idx) => activeBaselineEquityAt(idx));
       let normIdx = sIdx;
       while (normIdx <= eIdx && (eqArr[normIdx] == null || eqArr[normIdx] <= 0)) normIdx++;
       const s0 = (normIdx <= eIdx && eqArr[normIdx]) ? eqArr[normIdx] : 1;
+      const b10 = (normIdx <= eIdx && b1Arr[normIdx] != null && b1Arr[normIdx] > 0) ? b1Arr[normIdx] : 1;
       const b0 = (normIdx <= eIdx && blArr[normIdx] != null && blArr[normIdx] > 0) ? blArr[normIdx] : 1;
       const sNorm = eqArr.map((v) => (v != null ? v / s0 : null));
+      const b1Norm = b1Arr.map((v, idx) => (eqArr[idx] != null && v != null ? v / b10 : null));
       const bNorm = blArr.map((v, idx) => (eqArr[idx] != null && v != null ? v / b0 : null));
       let minV = Infinity, maxV = -Infinity;
       for (let i = sIdx; i <= eIdx; i++) {
-        if (sNorm[i] != null && isFinite(sNorm[i])) {
-          minV = Math.min(minV, sNorm[i]);
-          maxV = Math.max(maxV, sNorm[i]);
-        }
-        if (bNorm[i] != null && isFinite(bNorm[i])) {
-          minV = Math.min(minV, bNorm[i]);
-          maxV = Math.max(maxV, bNorm[i]);
-        }
+        [sNorm[i], b1Norm[i], hasDistinctLev ? bNorm[i] : null].forEach((v) => {
+          if (v != null && isFinite(v)) { minV = Math.min(minV, v); maxV = Math.max(maxV, v); }
+        });
       }
       if (!isFinite(minV)) { minV = 0.95; maxV = 1.05; }
       const mPad = Math.max(0.05, (maxV - minV) * 0.08);
@@ -1134,19 +1409,22 @@ table.trades tbody tr.selected { background: #dbeafe; }
       const yOf = (v) => PAD.t + (1 - (v - yMin) / (yMax - yMin)) * ph;
       niceTicks(yMin, yMax, 4).forEach((tv) => {
         const y = yOf(tv);
-        parts.push(`<line x1="${PAD.l}" y1="${y.toFixed(1)}" x2="${W - PAD.r}" y2="${y.toFixed(1)}" stroke="#f1f5f9"/>`);
-        parts.push(`<text x="${PAD.l - 6}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="#64748b" font-family="var(--mono)">${tv.toFixed(2)}×</text>`);
+        parts.push(`<line x1="${PAD.l}" y1="${y.toFixed(1)}" x2="${W - PAD.r}" y2="${y.toFixed(1)}" stroke="${tc.grid}"/>`);
+        parts.push(`<text x="${PAD.l - 6}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="${tc.axis}" font-family="var(--mono)">${tv.toFixed(2)}×</text>`);
       });
-      parts.push(`<path d="${buildPolylineSegments(bNorm, sIdx, eIdx, xOf, yOf)}" fill="none" stroke="#64748b" stroke-width="1.3" stroke-dasharray="4,3"/>`);
-      parts.push(`<path d="${buildPolylineSegments(sNorm, sIdx, eIdx, xOf, yOf)}" fill="none" stroke="#2563eb" stroke-width="1.8"/>`);
+      parts.push(`<path d="${buildPolylineSegments(b1Norm, sIdx, eIdx, xOf, yOf)}" fill="none" stroke="${tc.b1xLine}" stroke-width="1.35" stroke-dasharray="5,3"/>`);
+      if (hasDistinctLev) {
+        parts.push(`<path d="${buildPolylineSegments(bNorm, sIdx, eIdx, xOf, yOf)}" fill="none" stroke="${tc.bLevLine}" stroke-width="1.45" stroke-dasharray="2,3"/>`);
+      }
+      parts.push(`<path d="${buildPolylineSegments(sNorm, sIdx, eIdx, xOf, yOf)}" fill="none" stroke="${tc.stratLine}" stroke-width="1.9"/>`);
     } else if (state.subTab === "position") {
       // 空心折線（fill="none"，不填滿色塊）
       $("sub-legend").innerHTML = `<span style="color:#0f766e;font-weight:700;">— 總持股水位（空心折線，0%–100%）</span>`;
       const yOf = (v) => PAD.t + (1 - v) * ph;
       [0, 0.25, 0.5, 0.75, 1.0].forEach((tv) => {
         const y = yOf(tv);
-        parts.push(`<line x1="${PAD.l}" y1="${y.toFixed(1)}" x2="${W - PAD.r}" y2="${y.toFixed(1)}" stroke="#f1f5f9"/>`);
-        parts.push(`<text x="${PAD.l - 6}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="#64748b" font-family="var(--mono)">${(tv * 100).toFixed(0)}%</text>`);
+        parts.push(`<line x1="${PAD.l}" y1="${y.toFixed(1)}" x2="${W - PAD.r}" y2="${y.toFixed(1)}" stroke="${tc.grid}"/>`);
+        parts.push(`<text x="${PAD.l - 6}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="${tc.axis}" font-family="var(--mono)">${(tv * 100).toFixed(0)}%</text>`);
       });
       const posSeries = Array.from({ length: N }, (_, idx) => activePosAt(idx));
       parts.push(`<path d="${buildPolylineSegments(posSeries, sIdx, eIdx, xOf, yOf)}" fill="none" stroke="#0f766e" stroke-width="1.8"/>`);
@@ -1265,15 +1543,18 @@ table.trades tbody tr.selected { background: #dbeafe; }
         `<strong>${BUNDLE.prices.dates[i]}</strong>`,
         `收盤 ${fmtNum(BUNDLE.prices.close[i])} (開 ${fmtNum(BUNDLE.prices.open[i])} / 高 ${fmtNum(BUNDLE.prices.high[i])} / 低 ${fmtNum(BUNDLE.prices.low[i])})`,
         `策略淨值 ${fmtNum(activeEquityAt(i), 0)} ｜ 持股 ${fmtPct(activePosAt(i), 1, false)}`,
+        `1× 不曝險淨值 ${activeBaseline1xEquityAt(i) == null ? "—" : fmtNum(activeBaseline1xEquityAt(i), 0)}`,
         `${esc(activeBaseline().label)} 淨值 ${activeBaselineEquityAt(i) == null ? "—" : fmtNum(activeBaselineEquityAt(i), 0)}`,
       ];
       s.overlay_lines.forEach((ol) => {
         if (!state.hiddenOverlays.has(ol.id) && ol.values[i] != null) {
-          lines.push(`${esc(ol.name)}：${fmtNum(ol.values[i])}`);
+          lines.push(`<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${esc(overlayColor(ol))};margin-right:5px;"></span>${esc(ol.name)}：${fmtNum(ol.values[i])}`);
         }
       });
       dayTrades.forEach((t) => {
-        lines.push(`<span style="color:${t.side === "buy" ? "#f87171" : "#4ade80"};">${t.side === "buy" ? "▲ 買進" : "▼ 賣出"} [${esc(t.bucket)}] @ ${fmtNum(t.price)}</span>`);
+        const pal = bucketStyle(t.bucket);
+        const dotCol = t.side === "buy" ? pal.primary : pal.sell;
+        lines.push(`<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${dotCol};margin-right:5px;"></span><strong>${t.side === "buy" ? "▲ 買進" : "▽ 賣出"}</strong> [${esc(t.bucket)}] @ ${fmtNum(t.price)}`);
       });
 
       tip.innerHTML = lines.join("<br>");
@@ -1297,7 +1578,7 @@ table.trades tbody tr.selected { background: #dbeafe; }
     const s = curStrat();
     const mainInner = $("main-svg").innerHTML;
     const subInner = $("sub-svg").innerHTML;
-    const combined = `<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H_MAIN + H_SUB + 20}" viewBox="0 0 ${W} ${H_MAIN + H_SUB + 20}" style="background:#fff;font-family:sans-serif;">\n<g>${mainInner}</g>\n<g transform="translate(0,${H_MAIN + 20})">${subInner}</g>\n</svg>`;
+    const combined = `<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H_MAIN + H_SUB + 20}" viewBox="0 0 ${W} ${H_MAIN + H_SUB + 20}" style="background:${themeColors().bg};font-family:sans-serif;">\n<g>${mainInner}</g>\n<g transform="translate(0,${H_MAIN + 20})">${subInner}</g>\n</svg>`;
     const blob = new Blob([combined], { type: "image/svg+xml;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
