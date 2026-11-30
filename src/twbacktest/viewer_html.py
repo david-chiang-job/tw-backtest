@@ -430,6 +430,18 @@ table.trades tbody tr.selected { background: var(--row-sel); }
 .perf-stat-item .sk { color: var(--muted); }
 .perf-stat-item .sv { font-family: var(--mono); font-weight: 700; color: var(--text); }
 .perf-stat-item .sh { font-size: 11.5px; color: var(--muted); }
+.no-trigger-box { border-top: 1px dashed var(--border); margin-top: 8px; padding: 10px 10px; border-radius: 6px; background: var(--surface-alt); font-size: 12.5px; color: var(--muted); }
+.far-details { margin-top: 12px; border: 1px dashed var(--border); border-radius: 8px; padding: 8px 12px; background: var(--surface-alt); }
+.far-details summary { cursor: pointer; font-size: 12.5px; font-weight: 600; color: var(--muted); user-select: none; list-style: none; display: flex; align-items: center; justify-content: space-between; padding: 2px 2px; border-radius: 4px; }
+.far-details summary::-webkit-details-marker { display: none; }
+.far-details summary:hover { color: var(--text); }
+.far-details[open] summary .far-arrow { transform: rotate(90deg); }
+.far-arrow { display: inline-block; transition: transform 0.15s; font-size: 11px; }
+.far-grid { margin-top: 10px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 1024px) { .far-grid { grid-template-columns: 1fr; } }
+.far-col { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; opacity: 0.85; }
+.far-col-title { font-weight: 700; font-size: 13px; display: flex; align-items: center; gap: 6px; margin-bottom: 6px; color: var(--text); }
+.far-col .cond-item { border-top: 1px dashed var(--border); padding-top: 6px; margin-top: 6px; }
 </style>
 </head>
 <body>
@@ -504,6 +516,7 @@ table.trades tbody tr.selected { background: var(--row-sel); }
       </div>
     </div>
     <div class="tomorrow-grid" id="tomorrow-grid"></div>
+    <div id="tomorrow-far-wrap"></div>
   </section>
 
   <section class="perf-compare-wrap" id="kpi-grid"></section>
@@ -944,13 +957,68 @@ table.trades tbody tr.selected { background: var(--row-sel); }
     }).join("");
   }
 
+  const TWSE_DAILY_LIMIT = 0.10;
+  function isTomorrowReachable(c) {
+    if (!c) return false;
+    if (c.execution_mode === "next_open_confirmed") return true;
+    if (c.action === "hold" && c.trigger_price == null) return false;
+    if (c.trigger_price != null && c.pct_from_close != null) {
+      return Math.abs(c.pct_from_close) <= TWSE_DAILY_LIMIT + 1e-9;
+    }
+    return c.action !== "hold";
+  }
+
+  function renderCondCard(c, mutedStyle) {
+    const actCls = mutedStyle
+      ? "badge-gray"
+      : (c.action === "buy" ? "badge-red" : ((c.action === "sell" || c.action === "rebalance_sell") ? "badge-green" : (c.action === "arm_alert" ? "badge-amber" : "badge-gray")));
+    const actLabel = { buy: "買進", sell: "賣出", rebalance_sell: "護欄降檔", arm_alert: "警戒", hold: "持有" }[c.action] || c.action;
+    const execCls = mutedStyle
+      ? "badge-gray"
+      : (c.execution_mode === "intraday_touch" ? "badge-blue" : (c.execution_mode === "next_open_confirmed" ? "badge-red" : "badge-gray"));
+    let liveHtml = "";
+    if (!mutedStyle && state.intradayPrice != null && c.trigger_price != null && c.action !== "hold") {
+      const diff = c.trigger_price / state.intradayPrice - 1;
+      const isDropTrigger = (c.action === "buy" && c.pct_from_close <= 0) || (c.action === "sell" && c.pct_from_close <= 0) || c.action === "arm_alert";
+      const isHit = isDropTrigger ? (state.intradayPrice <= c.trigger_price) : (state.intradayPrice >= c.trigger_price);
+      liveHtml = isHit
+        ? `<span class="cond-live hit">已達觸發價！</span>`
+        : `<span class="cond-live near">距觸發 ${fmtPct(diff)}</span>`;
+    }
+    const priceLine = c.trigger_price != null
+      ? `<span class="cond-price">${fmtNum(c.trigger_price)}</span> <span style="font-family:var(--mono);font-size:12px;color:var(--muted);">(${fmtPct(c.pct_from_close)})</span>`
+      : "";
+    let amtHtml = "";
+    if (!mutedStyle && c.estimated_order_amount != null && c.estimated_order_amount > 0) {
+      const prefix = c.action === "buy" ? "預估買進金額" : (c.action === "rebalance_sell" ? "預估降檔賣出" : "預估賣出金額");
+      amtHtml = `<span class="order-amt">${prefix} ${fmtNum(c.estimated_order_amount, 0)}</span>`;
+    } else if (!mutedStyle && c.standby_cash != null && c.standby_cash > 0 && c.action === "arm_alert") {
+      amtHtml = `<span class="order-amt">待命現金 ${fmtNum(c.standby_cash, 0)}</span>`;
+    }
+    const noteLine = c.volume_note ? `<div class="cond-note">附加門檻：${formatLinesHtml(c.volume_note)}</div>` : "";
+    return `
+      <div class="cond-item">
+        <div class="cond-top">
+          <span class="badge ${actCls}">${actLabel}</span>
+          <span class="badge ${execCls}">${esc(c.execution_label)}</span>
+          ${priceLine}
+          ${amtHtml}
+          ${liveHtml}
+        </div>
+        <div class="cond-summary">${formatLinesHtml(c.summary)}</div>
+        ${noteLine}
+      </div>
+    `;
+  }
+
   function renderTomorrow() {
     const tm = activeTomorrow();
     const modeTag = isReplayMode() ? "【重播現況】" : "";
     const levTxt = tm.effective_leverage != null ? `｜實質曝險 ${fmtNum(tm.effective_leverage, 2)}×` : "";
-    $("tomorrow-heading").textContent = `${modeTag}明日觸發條件與預估下單金額（基準收盤 ${tm.as_of_date}：${fmtNum(tm.last_close)}｜持股 ${fmtPct(tm.current_position, 1, false)}${levTxt}）`;
-    const grid = $("tomorrow-grid");
-    grid.innerHTML = tm.buckets.map((b) => {
+    let totalReachable = 0;
+    let totalFar = 0;
+    const farColsHtml = [];
+    const cardsHtml = tm.buckets.map((b) => {
       const stCls = b.state === "holding" ? "badge-blue" : (b.state === "armed" ? "badge-amber" : "badge-gray");
       const symTag = b.symbol ? ` <span class="badge badge-gray">${esc(b.symbol)}</span>` : "";
       const levTag = b.leverage && Math.abs(b.leverage - 1) > 1e-6 ? ` <span class="badge badge-amber">${b.leverage}×</span>` : "";
@@ -961,48 +1029,28 @@ table.trades tbody tr.selected { background: var(--row-sel); }
       const costLine = b.avg_cost != null
         ? `<div class="bucket-cost">均價 ${fmtNum(b.avg_cost)} ｜ 未實現 <span class="${b.unrealized_return >= 0 ? "pos" : "neg"}">${fmtPct(b.unrealized_return)}</span>${assumeNote}</div>`
         : `<div class="bucket-cost">目前無持倉</div>`;
-      const condsHtml = (b.conditions && b.conditions.length)
-        ? b.conditions.map((c) => {
-            const actCls = c.action === "buy" ? "badge-red" : ((c.action === "sell" || c.action === "rebalance_sell") ? "badge-green" : (c.action === "arm_alert" ? "badge-amber" : "badge-gray"));
-            const actLabel = { buy: "買進", sell: "賣出", rebalance_sell: "護欄降檔", arm_alert: "警戒", hold: "持有" }[c.action] || c.action;
-            const execCls = c.execution_mode === "intraday_touch" ? "badge-blue" : (c.execution_mode === "next_open_confirmed" ? "badge-red" : "badge-gray");
-            let liveHtml = "";
-            if (state.intradayPrice != null && c.trigger_price != null && c.action !== "hold") {
-              const diff = c.trigger_price / state.intradayPrice - 1;
-              const isDropTrigger = (c.action === "buy" && c.pct_from_close <= 0) || (c.action === "sell" && c.pct_from_close <= 0) || c.action === "arm_alert";
-              const isHit = isDropTrigger ? (state.intradayPrice <= c.trigger_price) : (state.intradayPrice >= c.trigger_price);
-              liveHtml = isHit
-                ? `<span class="cond-live hit">已達觸發價！</span>`
-                : `<span class="cond-live near">距觸發 ${fmtPct(diff)}</span>`;
-            }
-            const priceLine = c.trigger_price != null
-              ? `<span class="cond-price">${fmtNum(c.trigger_price)}</span> <span style="font-family:var(--mono);font-size:12px;color:var(--muted);">(${fmtPct(c.pct_from_close)})</span>`
-              : "";
-            let amtHtml = "";
-            if (c.estimated_order_amount != null && c.estimated_order_amount > 0) {
-              const prefix = c.action === "buy" ? "預估買進金額" : (c.action === "rebalance_sell" ? "預估降檔賣出" : "預估賣出金額");
-              amtHtml = `<span class="order-amt">${prefix} ${fmtNum(c.estimated_order_amount, 0)}</span>`;
-            } else if (c.standby_cash != null && c.standby_cash > 0 && c.action === "arm_alert") {
-              amtHtml = `<span class="order-amt">待命現金 ${fmtNum(c.standby_cash, 0)}</span>`;
-            }
-            const noteLine = c.volume_note ? `<div class="cond-note">附加門檻：${formatLinesHtml(c.volume_note)}</div>` : "";
-            return `
-              <div class="cond-item">
-                <div class="cond-top">
-                  <span class="badge ${actCls}">${actLabel}</span>
-                  <span class="badge ${execCls}">${esc(c.execution_label)}</span>
-                  ${priceLine}
-                  ${amtHtml}
-                  ${liveHtml}
-                </div>
-                <div class="cond-summary">${formatLinesHtml(c.summary)}</div>
-                ${noteLine}
-              </div>
-            `;
-          }).join("")
-        : `<div class="cond-item cond-summary">目前無待觸發條件。</div>`;
+
+      const allConds = b.conditions || [];
+      const reachable = allConds.filter(isTomorrowReachable);
+      const unreachable = allConds.filter((c) => !isTomorrowReachable(c));
+      totalReachable += reachable.length;
+      totalFar += unreachable.length;
 
       const bCol = bucketStyle(b.bucket).primary;
+      const farBody = unreachable.length
+        ? unreachable.map((c) => renderCondCard(c, true)).join("")
+        : `<div class="cond-summary" style="color:var(--muted);">無遠端門檻</div>`;
+      farColsHtml.push(`
+        <div class="far-col" style="border-left:3px solid ${bCol};">
+          <div class="far-col-title"><span class="bucket-dot" style="background:${bCol};"></span><span>${esc(b.bucket)}</span></div>
+          ${farBody}
+        </div>
+      `);
+
+      const mainCondsHtml = reachable.length
+        ? reachable.map((c) => renderCondCard(c, false)).join("")
+        : `<div class="no-trigger-box">明日無可觸發條件（台股 ±10% 漲跌停內無買賣訊號）</div>`;
+
       return `
         <div class="bucket-card" style="border-left:4px solid ${bCol};">
           <div class="bucket-head">
@@ -1014,10 +1062,22 @@ table.trades tbody tr.selected { background: var(--row-sel); }
           </div>
           ${holdLine}
           ${costLine}
-          ${condsHtml}
+          ${mainCondsHtml}
         </div>
       `;
     }).join("");
+
+    const statusBadge = totalReachable > 0
+      ? ` <span class="badge badge-red">明日可觸發 ${totalReachable} 筆（±10% 內）</span>`
+      : ` <span class="badge badge-gray">明日無須掛單（±10% 內無觸發）</span>`;
+    $("tomorrow-heading").innerHTML = `${esc(modeTag)}明日觸發條件與預估下單金額（基準收盤 ${esc(tm.as_of_date)}：${fmtNum(tm.last_close)}｜持股 ${fmtPct(tm.current_position, 1, false)}${esc(levTxt)}）${statusBadge}`;
+    $("tomorrow-grid").innerHTML = cardsHtml;
+    $("tomorrow-far-wrap").innerHTML = totalFar > 0
+      ? `<details class="far-details">
+          <summary><span>展開全部遠端門檻／備查（明日 ±10% 無法觸發，共 ${totalFar} 筆）</span><span class="far-arrow">▶</span></summary>
+          <div class="far-grid">${farColsHtml.join("")}</div>
+        </details>`
+      : "";
   }
 
   function activeBaseline() {
