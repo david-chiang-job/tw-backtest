@@ -82,6 +82,7 @@ class SimulationResult:
     sub_indicators: list[dict]
     end_states: list[BucketEndState]
     tomorrow_signals: dict
+    effective_leverage: np.ndarray | None = None
 
 
 def _touch_bounds(open_, high, low, close, band=(0.10, 0.90)):
@@ -1656,6 +1657,30 @@ def compute_bucket_tomorrow(bucket: BucketSpec, market, state: BucketEndState) -
                 "pct_from_close": None,
                 "volume_note": None,
                 "summary": "此桶為永不賣出之核心底倉，無明日賣出觸發條件。",
+            })
+        elif ex_type == "gain_graduate":
+            tg = float(ex["target_gain"])
+            tgt_name = str(ex["graduate_target"])
+            fill_mode = ex.get("fill", "touch")
+            exec_mode = "intraday_touch" if fill_mode == "touch" else "close_confirm"
+            exec_label = "盤中觸價（可盤前預掛）" if fill_mode == "touch" else "收盤確認（次日開盤成交）"
+            cur_ur = (last_close / avg_cost - 1.0) if (avg_cost and avg_cost > 0 and abs(bucket.leverage - 1.0) <= 1e-12) else None
+            # For 1x, exact trigger is avg_cost * (1 + tg); for leveraged bucket, pct distance approximated via / leverage
+            if abs(bucket.leverage - 1.0) <= 1e-12 and avg_cost and avg_cost > 0:
+                trig_p = avg_cost * (1.0 + tg)
+                pct = trig_p / last_close - 1.0
+            else:
+                trig_p = None
+                pct = None
+            conditions.append({
+                "action": "sell",
+                "label": f"獲利達 +{tg * 100:.0f}% 畢業轉入 {tgt_name}",
+                "execution_mode": exec_mode,
+                "execution_label": exec_label,
+                "trigger_price": round(trig_p, 2) if trig_p is not None else None,
+                "pct_from_close": round(pct, 6) if pct is not None else None,
+                "volume_note": "嚴守零停損；畢業資金即時轉入目標核心桶，不退現金",
+                "summary": f"當本桶扣費稅帳面獲利達 +{tg * 100:.0f}% 時，全額畢業轉入「{tgt_name}」（不退現金）。",
             })
         elif ex_type == "trailing_stop":
             fill_mode = ex.get("fill", "touch")

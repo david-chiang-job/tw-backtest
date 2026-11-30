@@ -296,6 +296,7 @@ def run_buckets_lockstep(
         sub_indicators=res.sub_indicators,
         end_states=res.end_states,
         tomorrow_signals=res.tomorrow_signals,
+        effective_leverage=res.effective_leverage,
     )
     return sim_res, res.extra
 
@@ -401,7 +402,13 @@ def simulate_preset_full(
         needs_lockstep = (
             preset.rebalance.mode != "none"
             or preset.rebalance.core_cash_mode != "wait_entry"
-            or any(abs(b.leverage - 1.0) > 1e-12 or abs(b.annual_drag) > 1e-12 for b in preset.buckets)
+            or any(
+                abs(b.leverage - 1.0) > 1e-12
+                or abs(b.annual_drag) > 1e-12
+                or b.exit.get("type") == "gain_graduate"
+                or b.reentry_switch != "none"
+                for b in preset.buckets
+            )
         )
         if needs_lockstep:
             sim_res, _ = run_buckets_lockstep(preset, market, acc, cst, start_idx=start_idx)
