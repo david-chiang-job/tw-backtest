@@ -70,6 +70,7 @@ class BucketSpec:
     symbol: str | None = None
     fill_priority: int | None = None
     guardrail_target: str | None = None
+    reentry_switch: str = "none"
 
 
 @dataclass(frozen=True)
@@ -134,7 +135,7 @@ class PortfolioStateConfig:
 
 
 ENTRY_TYPES = ("ma_below", "drawdown_below", "drawdown_rebound", "rvol_ma_ladder", "band_rebalance")
-EXIT_TYPES = ("hold", "trailing_stop", "right_shoulder_breakdown", "ma_above")
+EXIT_TYPES = ("hold", "trailing_stop", "right_shoulder_breakdown", "ma_above", "gain_graduate")
 FILL_MODES = ("touch", "close_next_open")
 REBALANCE_MODES = ("none", "flow_only", "funnel_guardrail")
 CORE_CASH_MODES = ("wait_entry", "buy_now")
@@ -426,6 +427,24 @@ def _validate_exit_rule(rule: dict, where: str) -> dict:
             raise ConfigError(f"{where}：hold 不接受額外鍵 {sorted(set(rule) - {'type'})}")
         return out
 
+    if rtype == "gain_graduate":
+        allowed = {"type", "target_gain", "graduate_target", "min_profit", "fill", "band"}
+        if set(rule) - allowed:
+            raise ConfigError(f"{where}：不認得的鍵 {sorted(set(rule) - allowed)}")
+        out["fill"] = _check_fill_mode(rule, where, default="touch")
+        tg = _check_num(rule.get("target_gain"), "target_gain", where)
+        if tg <= 0.0:
+            raise ConfigError(f"{where}：target_gain 必須 > 0（目前 {tg!r}）")
+        gt_name = rule.get("graduate_target")
+        if not isinstance(gt_name, str) or not gt_name.strip():
+            raise ConfigError(f"{where}：graduate_target 必須是非空桶名字串")
+        out["graduate_target"] = gt_name.strip()
+        if "min_profit" in rule:
+            _check_num(rule["min_profit"], "min_profit", where)
+        else:
+            out["min_profit"] = 0.0
+        return out
+
     if rtype == "trailing_stop":
         allowed = {"type", "activate_gain", "pullback", "min_profit", "fill", "band"}
         if set(rule) - allowed:
@@ -636,6 +655,7 @@ def parse_preset(raw: dict, *, source_name: str) -> PresetConfig:
         "symbol",
         "fill_priority",
         "guardrail_target",
+        "reentry_switch",
     }
     buckets: list[BucketSpec] = []
     seen_bnames: set[str] = set()
@@ -661,6 +681,9 @@ def parse_preset(raw: dict, *, source_name: str) -> PresetConfig:
         exit_rule = _validate_exit_rule(b.get("exit", {"type": "hold"}), f"{where}.exit")
         reentry = _validate_entry_rule(b["reentry"], f"{where}.reentry") if "reentry" in b else None
         lev, drag, sym, fp, gt = _parse_bucket_optional_attrs(b, where)
+        rsw = b.get("reentry_switch", "none")
+        if rsw not in ("none", "strict_profit"):
+            raise ConfigError(f"{where}：reentry_switch 僅支援 'none' 或 'strict_profit'（目前 {rsw!r}）")
         buckets.append(
             BucketSpec(
                 name=b_name,
@@ -673,6 +696,7 @@ def parse_preset(raw: dict, *, source_name: str) -> PresetConfig:
                 symbol=sym,
                 fill_priority=fp,
                 guardrail_target=gt,
+                reentry_switch=rsw,
             )
         )
     if abs(total_w - 1.0) > 1e-6:
@@ -685,6 +709,14 @@ def parse_preset(raw: dict, *, source_name: str) -> PresetConfig:
                 )
             if b.guardrail_target == b.name:
                 raise ConfigError(f"Preset {source_name}：桶 {b.name!r} 的 guardrail_target 不可指向自己")
+        if b.exit.get("type") == "gain_graduate":
+            grad_t = b.exit["graduate_target"]
+            if grad_t not in seen_bnames:
+                raise ConfigError(
+                    f"Preset {source_name}：桶 {b.name!r} 的 graduate_target={grad_t!r} 不存在於 [[buckets]]"
+                )
+            if grad_t == b.name:
+                raise ConfigError(f"Preset {source_name}：桶 {b.name!r} 的 graduate_target 不可指向自己")
 
     reb_raw = raw.get("rebalance", {})
     if not isinstance(reb_raw, dict):
