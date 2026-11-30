@@ -753,6 +753,74 @@ def run_multi_bucket(
                             if c <= trig and ri not in pending_buy_rungs[k]:
                                 pending_buy_rungs[k].append(ri)
 
+
+            if (
+                b.reentry_switch == "strict_profit"
+                and ent_type == "rvol_ma_ladder"
+                and units[k] <= 1e-12
+                and cash[k] <= 1.0
+                and not did_trade[k]
+            ):
+                sw_tgt = b.exit.get("graduate_target") or b.guardrail_target
+                if sw_tgt is not None and sw_tgt in bname_to_idx:
+                    ti = bname_to_idx[sw_tgt]
+                    rungs_sw = ent["rungs"]
+                    rung_trigs_sw = ser[f"{active_tag}_rung_trigs"]
+                    ent_fill_sw = ent.get("fill", "touch")
+                    ent_band_sw = tuple(ent.get("band", (0.10, 0.90)))
+                    lower_sw, _ = _touch_bounds(o, h, lo_p, c, ent_band_sw)
+                    trig0 = float(rung_trigs_sw[0, d])
+                    if (
+                        units[ti] > 1e-12
+                        and avg_cost[ti] is not None
+                        and np.isfinite(trig0)
+                        and trig0 > 0.0
+                        and ent_fill_sw == "touch"
+                        and lower_sw <= trig0
+                    ):
+                        fill_1x = o if o <= trig0 else trig0
+                        px_ti = leveraged_price_at(nav_list[ti], close, d, fill_1x, leverages[ti], drags[ti])
+                        net_ti = px_ti * (1.0 - slip) * (1.0 - raw_sf - raw_tax)
+                        if net_ti >= float(avg_cost[ti]) - 1e-12:
+                            tot_v = float(np.sum(cash)) + sum(
+                                float(units[j]) * leveraged_price_at(nav_list[j], close, d, fill_1x, leverages[j], drags[j])
+                                for j in range(m)
+                            )
+                            amt = min(float(units[ti]) * px_ti, tot_v * float(b.weight))
+                            if amt > 1.0 and px_ti > 0.0:
+                                sh_ti = min(float(units[ti]), amt / px_ti)
+                                gross = sh_ti * px_ti * (1.0 - slip)
+                                fee = gross * raw_sf
+                                tax = gross * raw_tax
+                                proceeds = gross - fee - tax
+                                tret = proceeds / (sh_ti * float(avg_cost[ti])) - 1.0
+                                if tret >= -1e-9:
+                                    units[ti] -= sh_ti
+                                    if units[ti] <= 1e-12:
+                                        units[ti] = 0.0
+                                        avg_cost[ti] = None
+                                    trades.append(
+                                        TradeRecord(
+                                            date=str(dates[d]),
+                                            day_index=d,
+                                            side="sell",
+                                            bucket=buckets[ti].name,
+                                            reason=f"嚴格保本切回 {b.name}（D2 觸發）",
+                                            price=round(fill_1x * (1.0 - slip), 4),
+                                            trigger=round(trig0, 4),
+                                            qty=round(-sh_ti, 4),
+                                            fee=round(fee, 2),
+                                            tax=round(tax, 2),
+                                            trade_return=round(tret, 6),
+                                            position_after=0.0,
+                                        )
+                                    )
+                                    cash[k] += proceeds
+                                    if _bucket_buy(k, d, fill_1x, trig0, proceeds, f"自 {buckets[ti].name} 嚴格保本切回買進"):
+                                        ladder_filled[k] = [True] * len(rungs_sw)
+                                        trailing_active[k] = False
+                                        did_trade[k] = True
+
             if units[k] > 0.0 and not did_trade[k]:
                 ac = avg_cost[k]
                 assert ac is not None
@@ -762,7 +830,60 @@ def run_multi_bucket(
                 if peak_close[k] is None:
                     peak_close[k] = px_c
 
-                if ex_type == "trailing_stop":
+                if ex_type == "gain_graduate":
+                    ex_fill = ex.get("fill", "touch")
+                    ex_band = tuple(ex.get("band", (0.10, 0.90)))
+                    tg = float(ex["target_gain"])
+                    tgt_name = str(ex["graduate_target"])
+                    eff_keep = (1.0 - slip) * (1.0 - raw_sf - raw_tax)
+                    trig_px = (ac * (1.0 + tg) / eff_keep) if eff_keep > 0.0 else float("inf")
+                    px_o = leveraged_price_at(nav_list[k], close, d, o, leverages[k], drags[k])
+                    px_h = leveraged_price_at(nav_list[k], close, d, h, leverages[k], drags[k])
+                    px_l = leveraged_price_at(nav_list[k], close, d, lo_p, leverages[k], drags[k])
+                    _, upper_px = _touch_bounds(px_o, px_h, px_l, px_c, ex_band)
+                    if ex_fill == "touch" and upper_px >= trig_px:
+                        sell_px = px_o if px_o >= trig_px else trig_px
+                        reinv_1x = o if px_o >= trig_px else c
+                        exec_p = sell_px * (1.0 - slip)
+                        gross = units[k] * exec_p
+                        fee = gross * raw_sf
+                        tax = gross * raw_tax
+                        proceeds = gross - fee - tax
+                        trade_ret = proceeds / (units[k] * ac) - 1.0
+                        if trade_ret >= (ex_min_profit if ex_min_profit is not None else 0.0) - 1e-12:
+                            if trade_ret < -1e-9:
+                                loss_sells += 1
+                            sold_q = units[k]
+                            units[k] = 0.0
+                            avg_cost[k] = None
+                            peak_close[k] = None
+                            trailing_active[k] = False
+                            has_exited_once[k] = True
+                            if ladder_filled[k]:
+                                ladder_filled[k] = [False] * len(ladder_filled[k])
+                            trades.append(
+                                TradeRecord(
+                                    date=str(dates[d]),
+                                    day_index=d,
+                                    side="sell",
+                                    bucket=b.name,
+                                    reason=f"獲利達 +{tg * 100:.0f}% 畢業轉入 {tgt_name}",
+                                    price=round(reinv_1x * (1.0 - slip), 4),
+                                    trigger=round(trig_px, 4),
+                                    qty=round(-sold_q, 4),
+                                    fee=round(fee, 2),
+                                    tax=round(tax, 2),
+                                    trade_return=round(trade_ret, 6),
+                                    position_after=0.0,
+                                )
+                            )
+                            if tgt_name in bname_to_idx:
+                                ti = bname_to_idx[tgt_name]
+                                cash[ti] += proceeds
+                                _bucket_buy(ti, d, reinv_1x, reinv_1x, proceeds, f"承接 {b.name} 畢業資金")
+                            else:
+                                cash[k] += proceeds
+                elif ex_type == "trailing_stop":
                     ex_fill = ex.get("fill", "touch")
                     ex_band = tuple(ex.get("band", (0.10, 0.90)))
                     lower_ex, _ = _touch_bounds(o, h, lo_p, c, ex_band)
