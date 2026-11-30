@@ -295,19 +295,22 @@ def enrich_tomorrow_bucket(
         cc = dict(c)
         act = cc.get("action")
         if act == "buy":
-            est_amt = float(cash) / (1.0 + float(buy_fee)) if cash > 0.0 else 0.0
-            cc["estimated_order_amount"] = round(est_amt, 2)
+            if cc.get("estimated_order_amount") is None:
+                cf = float(cc.get("cash_fraction", 1.0))
+                est_amt = (float(cash) * cf) / (1.0 + float(buy_fee)) if cash > 0.0 else 0.0
+                cc["estimated_order_amount"] = round(est_amt, 2)
             cc["standby_cash"] = round(float(cash), 2)
         elif act == "arm_alert":
             cc["estimated_order_amount"] = None
             cc["standby_cash"] = round(float(cash), 2)
         elif act == "sell":
-            trig_p = cc.get("trigger_price")
-            if trig_p is not None and abs(bucket.leverage - 1.0) <= 1e-12 and units > 0.0:
-                est_amt = float(units) * float(trig_p)
-            else:
-                est_amt = mv
-            cc["estimated_order_amount"] = round(est_amt, 2)
+            if cc.get("estimated_order_amount") is None:
+                trig_p = cc.get("trigger_price")
+                if trig_p is not None and abs(bucket.leverage - 1.0) <= 1e-12 and units > 0.0:
+                    est_amt = float(units) * float(trig_p)
+                else:
+                    est_amt = mv
+                cc["estimated_order_amount"] = round(est_amt, 2)
         else:
             cc["estimated_order_amount"] = None
         new_conds.append(cc)
@@ -390,6 +393,13 @@ def run_buckets_lockstep(
     pending_sell = [False] * m
     pending_sell_reason = [""] * m
     pending_guardrail_sell = np.zeros(m, dtype=np.float64)
+    pending_buy_rungs: list[list[int]] = [[] for _ in range(m)]
+    ladder_filled: list[list[bool]] = [
+        [False] * len(b.entry["rungs"]) if b.entry["type"] == "rvol_ma_ladder" else []
+        for b in buckets
+    ]
+    pending_band_rebal_side: list[str | None] = [None] * m
+    pending_band_rebal_amt = np.zeros(m, dtype=np.float64)
     cost_assumed = [False] * m
 
     as_of_raw_idx = max(0, min(int(start_idx), n - 1))
@@ -471,8 +481,19 @@ def run_buckets_lockstep(
     else:
         cash[:] = float(account.cash) * target_w
 
+    if is_replay:
+        for i in range(m):
+            if ladder_filled[i] and units[i] > 0.0 and cash[i] <= 1.0:
+                ladder_filled[i] = [True] * len(ladder_filled[i])
+
     daily_cf_amt, daily_cf_notes, is_payday = _build_cashflow_schedule(dates, as_of_raw_idx, as_of_aligned, portfolio_state)
     check_mask = _build_check_mask(dates, is_payday, reb.check_schedule)
+    band_check_masks = [
+        _build_check_mask(dates, is_payday, b.entry.get("check_schedule", "month_start"))
+        if b.entry["type"] == "band_rebalance"
+        else None
+        for b in buckets
+    ]
 
     # 紀錄序列（長度 = n，最後依 as_of_raw_idx 切片）
     total_equity = np.full(n, np.nan, dtype=np.float64)
@@ -614,6 +635,8 @@ def run_buckets_lockstep(
                     armed_rebound[k] = False
                     trough_close[k] = None
                     has_exited_once[k] = True
+                    if ladder_filled[k]:
+                        ladder_filled[k] = [False] * len(ladder_filled[k])
                     did_trade[k] = True
                     trades.append(
                         TradeRecord(
@@ -688,8 +711,79 @@ def run_buckets_lockstep(
                             alloc = route_cash_underweight(proceeds, cash, mv_op, target_w, exclude_idx=k)
                             cash[:] += alloc
 
-        # 2. 處理昨日收盤確認之次日開盤買進
+        # 1c. 單桶區間再平衡（次日開盤加碼或零虧損減碼）
         for k in range(m):
+            r_side = pending_band_rebal_side[k]
+            if r_side is not None:
+                r_amt = float(pending_band_rebal_amt[k])
+                pending_band_rebal_side[k] = None
+                pending_band_rebal_amt[k] = 0.0
+                r_mp = float(buckets[k].entry.get("min_profit", 0.0))
+                if r_side == "buy" and cash[k] > 1.0 and r_amt > 1.0:
+                    spend = min(float(cash[k]), r_amt)
+                    if _bucket_buy(k, d, o, o, spend, "區間再平衡加碼"):
+                        did_trade[k] = True
+                elif r_side == "sell" and units[k] > 0.0 and r_amt > 1.0:
+                    px_open = leveraged_price_at(nav_list[k], close, d, o, leverages[k], drags[k])
+                    net_px = px_open * (1.0 - slip) * (1.0 - raw_sf - raw_tax)
+                    ac = avg_cost[k] or 0.0
+                    if (avg_cost[k] is None or net_px >= ac * (1.0 + r_mp) - 1e-12) and px_open > 0.0:
+                        sh_sell = min(units[k], r_amt / px_open)
+                        if sh_sell > 1e-9:
+                            exec_p = px_open * (1.0 - slip)
+                            gross = sh_sell * exec_p
+                            fee = gross * raw_sf
+                            tax = gross * raw_tax
+                            proceeds = gross - fee - tax
+                            trade_ret = (proceeds / (sh_sell * ac) - 1.0) if ac > 0.0 else None
+                            if trade_ret is None or trade_ret >= r_mp - 1e-12:
+                                if trade_ret is not None and trade_ret < -1e-9:
+                                    loss_sells += 1
+                                cash[k] += proceeds
+                                units[k] -= sh_sell
+                                if units[k] <= 1e-12:
+                                    units[k] = 0.0
+                                    avg_cost[k] = None
+                                    peak_close[k] = None
+                                did_trade[k] = True
+                                trades.append(
+                                    TradeRecord(
+                                        date=str(dates[d]),
+                                        day_index=d,
+                                        side="sell",
+                                        bucket=buckets[k].name,
+                                        reason="區間再平衡減碼",
+                                        price=round(o * (1.0 - slip), 4),
+                                        trigger=round(o, 4),
+                                        qty=round(-sh_sell, 4),
+                                        fee=round(fee, 2),
+                                        tax=round(tax, 2),
+                                        trade_return=round(trade_ret, 6) if trade_ret is not None else None,
+                                        position_after=0.0,
+                                    )
+                                )
+
+        # 2. 處理昨日收盤確認之次日開盤買進（含 rvol_ma_ladder 收盤確認分批買進）
+        for k in range(m):
+            if pending_buy_rungs[k] and cash[k] > 1.0:
+                active_ent = buckets[k].reentry if (has_exited_once[k] and buckets[k].reentry is not None) else buckets[k].entry
+                rungs = active_ent["rungs"]
+                if len(ladder_filled[k]) != len(rungs):
+                    ladder_filled[k] = [False] * len(rungs)
+                rem_frac = sum(float(rg["fraction"]) for ri, rg in enumerate(rungs) if not ladder_filled[k][ri])
+                hit_rungs = [ri for ri in pending_buy_rungs[k] if not ladder_filled[k][ri]]
+                pending_buy_rungs[k] = []
+                if hit_rungs and rem_frac > 0.0:
+                    hit_frac = sum(float(rungs[ri]["fraction"]) for ri in hit_rungs)
+                    spend = float(cash[k]) * min(1.0, hit_frac / rem_frac)
+                    if _bucket_buy(k, d, o, o, spend, f"rvol_ma_ladder 第 {','.join(str(ri + 1) for ri in hit_rungs)} 段收盤確認買進"):
+                        for ri in hit_rungs:
+                            ladder_filled[k][ri] = True
+                        trailing_active[k] = False
+                        did_trade[k] = True
+            else:
+                pending_buy_rungs[k] = []
+
             if pending_buy[k] and cash[k] > 1.0:
                 reason_now = pending_buy_reason[k]
                 pending_buy[k] = False
@@ -702,6 +796,14 @@ def run_buckets_lockstep(
             else:
                 pending_buy[k] = False
                 pending_buy_reason[k] = ""
+
+        # 2b. band_rebalance 桶於非重播首日立即依目標權重建倉
+        if not is_replay and d == loop_start:
+            for k in range(m):
+                if buckets[k].entry["type"] == "band_rebalance" and units[k] == 0.0 and cash[k] > 1.0 and not did_trade[k]:
+                    w_tgt = float(buckets[k].entry["target_equity_weight"])
+                    if _bucket_buy(k, d, o, o, float(cash[k]) * w_tgt, "區間再平衡初始建倉"):
+                        did_trade[k] = True
 
         # 3. 當日新資金注入（單筆或固定月投，於開盤撥入）
         if d in daily_cf_amt and daily_cf_amt[d] > 0.0:
@@ -720,7 +822,7 @@ def run_buckets_lockstep(
                 alloc = route_cash_underweight(cf_amt, cash, mv_op, target_w)
 
             # core_cash_mode == "buy_now"：若長抱核心群組已有持股，剛撥進核心的新資金直接於開盤買進
-            hold_indices = [j for j in range(m) if buckets[j].exit["type"] == "hold"]
+            hold_indices = [j for j in range(m) if buckets[j].exit["type"] == "hold" and buckets[j].entry["type"] != "band_rebalance"]
             core_active = any(units[j] > 0.0 for j in hold_indices)
             alloc_record = {buckets[j].name: round(float(alloc[j]), 2) for j in range(m) if alloc[j] > 0.01}
             for j in range(m):
@@ -747,7 +849,8 @@ def run_buckets_lockstep(
             ent = b.reentry if active_tag == "reentry" else b.entry
             ent_type = ent["type"]
             ent_fill = ent.get("fill", "touch")
-            ent_band = tuple(ent.get("band", (0.10, 0.90)))
+            raw_ent_band = ent.get("band", (0.10, 0.90))
+            ent_band = tuple(raw_ent_band) if isinstance(raw_ent_band, (list, tuple)) else (0.10, 0.90)
             lower_ent, upper_ent = _touch_bounds(o, h, lo_p, c, ent_band)
 
             # 4a. 進場（空手，或手上有待命現金可加碼）
@@ -802,6 +905,36 @@ def run_buckets_lockstep(
                             elif trough_close[k] is not None and c < float(trough_close[k]):
                                 trough_close[k] = c
 
+                elif ent_type == "rvol_ma_ladder":
+                    rungs = ent["rungs"]
+                    if len(ladder_filled[k]) != len(rungs) or all(ladder_filled[k]):
+                        ladder_filled[k] = [False] * len(rungs)
+                    rung_trigs = ser[f"{active_tag}_rung_trigs"]
+                    for ri in range(len(rungs)):
+                        if not ladder_filled[k][ri]:
+                            tv = float(rung_trigs[ri, d])
+                            if np.isfinite(tv):
+                                buy_lines[k][d] = tv
+                            break
+                    for ri, rg in enumerate(rungs):
+                        if ladder_filled[k][ri] or cash[k] <= 1.0:
+                            continue
+                        trig = float(rung_trigs[ri, d])
+                        if not np.isfinite(trig) or trig <= 0.0:
+                            continue
+                        if ent_fill == "touch":
+                            if lower_ent <= trig:
+                                rem_frac = sum(float(r["fraction"]) for j, r in enumerate(rungs) if not ladder_filled[k][j])
+                                spend = float(cash[k]) * min(1.0, float(rg["fraction"]) / rem_frac) if rem_frac > 0.0 else float(cash[k])
+                                fill_p = o if o <= trig else trig
+                                if _bucket_buy(k, d, fill_p, trig, spend, f"rvol_ma_ladder 第 {ri + 1} 段觸價買進"):
+                                    ladder_filled[k][ri] = True
+                                    trailing_active[k] = False
+                                    did_trade[k] = True
+                        else:
+                            if c <= trig and ri not in pending_buy_rungs[k]:
+                                pending_buy_rungs[k].append(ri)
+
             # 4b. 出場（持股中）
             if units[k] > 0.0 and not did_trade[k]:
                 ac = avg_cost[k]
@@ -854,6 +987,8 @@ def run_buckets_lockstep(
                                 peak_close[k] = None
                                 trailing_active[k] = False
                                 has_exited_once[k] = True
+                                if ladder_filled[k]:
+                                    ladder_filled[k] = [False] * len(ladder_filled[k])
                                 trades.append(
                                     TradeRecord(
                                         date=str(dates[d]),
@@ -909,6 +1044,8 @@ def run_buckets_lockstep(
                                     avg_cost[k] = None
                                     peak_close[k] = None
                                     has_exited_once[k] = True
+                                    if ladder_filled[k]:
+                                        ladder_filled[k] = [False] * len(ladder_filled[k])
                                     trades.append(
                                         TradeRecord(
                                             date=str(dates[d]),
@@ -974,6 +1111,27 @@ def run_buckets_lockstep(
                     if w_act > float(target_w[k]) + float(reb.guardrail_band) and net_cl >= float(avg_cost[k]) - 1e-12:
                         pending_guardrail_sell[k] = float(mv_cl[k]) - float(target_w[k]) * tot_nav
 
+        for k in range(m):
+            b_mask = band_check_masks[k]
+            if b_mask is not None and d > as_of_raw_idx and b_mask[d]:
+                b_tot = float(cash[k] + mv_cl[k])
+                if b_tot > 0.0:
+                    w_tgt = float(buckets[k].entry["target_equity_weight"])
+                    b_val = float(buckets[k].entry["band"])
+                    r_mp = float(buckets[k].entry.get("min_profit", 0.0))
+                    w_eq = float(mv_cl[k]) / b_tot
+                    if w_eq < w_tgt - b_val:
+                        delta = min(float(cash[k]), w_tgt * b_tot - float(mv_cl[k]))
+                        if delta > 1.0:
+                            pending_band_rebal_side[k] = "buy"
+                            pending_band_rebal_amt[k] = delta
+                    elif w_eq > w_tgt + b_val and units[k] > 0.0:
+                        delta = float(mv_cl[k]) - w_tgt * b_tot
+                        net_cl = float(nav_list[k][d]) * (1.0 - slip) * (1.0 - raw_sf - raw_tax)
+                        if delta > 1.0 and (avg_cost[k] is None or net_cl >= float(avg_cost[k]) * (1.0 + r_mp) - 1e-12):
+                            pending_band_rebal_side[k] = "sell"
+                            pending_band_rebal_amt[k] = delta
+
     # 組合覆蓋線與副圖指標
     all_overlays: list[dict] = []
     all_subs: list[dict] = []
@@ -1033,6 +1191,30 @@ def run_buckets_lockstep(
     for k in range(m):
         b = buckets[k]
         st_str = "holding" if units[k] > 0.0 else ("armed" if armed_rebound[k] else "flat")
+        eff_side = (
+            "sell"
+            if pending_sell[k]
+            else ("buy" if (pending_buy[k] or pending_buy_rungs[k]) else pending_band_rebal_side[k])
+        )
+        eff_reason = (
+            pending_sell_reason[k]
+            if pending_sell[k]
+            else (
+                pending_buy_reason[k]
+                if pending_buy[k]
+                else (
+                    f"rvol_ma_ladder 第 {','.join(str(ri + 1) for ri in pending_buy_rungs[k])} 段收盤確認買進"
+                    if pending_buy_rungs[k]
+                    else (
+                        "區間再平衡加碼"
+                        if pending_band_rebal_side[k] == "buy"
+                        else ("區間再平衡減碼" if pending_band_rebal_side[k] == "sell" else None)
+                    )
+                )
+            )
+        )
+        mv_k_end = float(units[k]) * float(nav_list[k][-1])
+        tot_k_end = float(cash[k]) + mv_k_end
         es = BucketEndState(
             bucket=b.name,
             weight=b.weight,
@@ -1042,8 +1224,11 @@ def run_buckets_lockstep(
             trailing_active=trailing_active[k],
             trough_close=trough_close[k],
             has_exited_once=has_exited_once[k],
-            pending_next_open_side="sell" if pending_sell[k] else ("buy" if pending_buy[k] else None),
-            pending_next_open_reason=pending_sell_reason[k] if pending_sell[k] else (pending_buy_reason[k] if pending_buy[k] else None),
+            pending_next_open_side=eff_side,
+            pending_next_open_reason=eff_reason,
+            ladder_filled=tuple(ladder_filled[k]),
+            pending_next_open_amount=round(float(pending_band_rebal_amt[k]), 2) if pending_band_rebal_side[k] is not None else None,
+            bucket_equity_weight=round(mv_k_end / tot_k_end, 6) if tot_k_end > 0.0 else None,
         )
         end_states.append(es)
         tb_raw = compute_bucket_tomorrow(b, market, es)

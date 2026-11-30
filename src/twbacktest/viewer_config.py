@@ -133,7 +133,7 @@ class PortfolioStateConfig:
     source_path: str | None = None
 
 
-ENTRY_TYPES = ("ma_below", "drawdown_below", "drawdown_rebound")
+ENTRY_TYPES = ("ma_below", "drawdown_below", "drawdown_rebound", "rvol_ma_ladder", "band_rebalance")
 EXIT_TYPES = ("hold", "trailing_stop", "right_shoulder_breakdown", "ma_above")
 FILL_MODES = ("touch", "close_next_open")
 REBALANCE_MODES = ("none", "flow_only", "funnel_guardrail")
@@ -310,6 +310,36 @@ def _validate_entry_rule(rule: dict, where: str) -> dict:
     if rtype not in ENTRY_TYPES:
         raise ConfigError(f"{where}：不認得的進場規則 type={rtype!r}（可用：{', '.join(ENTRY_TYPES)}）")
     out = dict(rule)
+    if rtype == "band_rebalance":
+        allowed = {"type", "target_equity_weight", "band", "check_schedule", "min_profit", "fill"}
+        if set(rule) - allowed:
+            raise ConfigError(f"{where}：不認得的鍵 {sorted(set(rule) - allowed)}")
+        mode = rule.get("fill", "close_next_open")
+        if mode != "close_next_open":
+            raise ConfigError(f"{where}：band_rebalance 僅支援 fill='close_next_open'（目前 {mode!r}）")
+        out["fill"] = mode
+        w_tgt = _check_num(rule.get("target_equity_weight"), "target_equity_weight", where)
+        if not 0.0 < w_tgt < 1.0:
+            raise ConfigError(f"{where}：target_equity_weight 須介於 (0, 1)（目前 {w_tgt!r}）")
+        b_val = _check_num(rule.get("band"), "band", where)
+        if not 0.0 < b_val < 1.0:
+            raise ConfigError(f"{where}：band 須介於 (0, 1)（目前 {b_val!r}）")
+        if w_tgt - b_val < -1e-12 or w_tgt + b_val > 1.0 + 1e-12:
+            raise ConfigError(
+                f"{where}：target_equity_weight ± band 必須落在 [0, 1] 範圍內（目前 {w_tgt!r} ± {b_val!r}）"
+            )
+        sched = rule.get("check_schedule", "month_start")
+        if sched not in CHECK_SCHEDULES:
+            raise ConfigError(
+                f"{where}：check_schedule 只能是 {'、'.join(CHECK_SCHEDULES)}（目前 {sched!r}）"
+            )
+        out["check_schedule"] = sched
+        mp = _check_num(rule.get("min_profit", 0.0), "min_profit", where)
+        if mp < 0.0:
+            raise ConfigError(f"{where}：min_profit 不可小於 0（嚴守零停損硬約束，目前 {mp!r}）")
+        out["min_profit"] = mp
+        return out
+
     out["fill"] = _check_fill_mode(rule, where, default="touch")
 
     if rtype == "ma_below":
@@ -344,6 +374,41 @@ def _validate_entry_rule(rule: dict, where: str) -> dict:
             r_atr = _check_num(rule.get("atr_min_ratio", 0.0), "atr_min_ratio", where)
             if r_atr < 0.0:
                 raise ConfigError(f"{where}：atr_min_ratio 不可小於 0")
+    elif rtype == "rvol_ma_ladder":
+        allowed = {"type", "ma_days", "vol_window", "rungs", "fill", "band"}
+        if set(rule) - allowed:
+            raise ConfigError(f"{where}：不認得的鍵 {sorted(set(rule) - allowed)}")
+        _check_pos_int(rule.get("ma_days"), "ma_days", where, min_val=2)
+        _check_pos_int(rule.get("vol_window"), "vol_window", where, min_val=5)
+        rungs_raw = rule.get("rungs")
+        if not isinstance(rungs_raw, list) or not rungs_raw:
+            raise ConfigError(f"{where}：rungs 必須是非空清單")
+        parsed_rungs = []
+        seen_k = set()
+        frac_sum = 0.0
+        for ridx, rg in enumerate(rungs_raw):
+            rw = f"{where}.rungs[{ridx}]"
+            if not isinstance(rg, dict):
+                raise ConfigError(f"{rw} 必須是表")
+            extra_rg = set(rg) - {"k_sigma", "fraction"}
+            if extra_rg:
+                raise ConfigError(f"{rw}：不認得的鍵 {sorted(extra_rg)}")
+            ks = _check_num(rg.get("k_sigma"), "k_sigma", rw)
+            if ks >= 0.0:
+                raise ConfigError(f"{rw}：k_sigma 必須為負數（目前 {ks!r}）")
+            if ks in seen_k:
+                raise ConfigError(f"{rw}：重複的 k_sigma={ks!r}")
+            seen_k.add(ks)
+            fr = _check_num(rg.get("fraction"), "fraction", rw)
+            if not 0.0 < fr <= 1.0:
+                raise ConfigError(f"{rw}：fraction 須介於 (0, 1]（目前 {fr!r}）")
+            frac_sum += fr
+            parsed_rungs.append({"k_sigma": ks, "fraction": fr})
+        if abs(frac_sum - 1.0) > 1e-6:
+            raise ConfigError(f"{where}：rungs 的 fraction 總和必須為 1.0（目前 {frac_sum:.6f}）")
+        # 由淺到深排序（k_sigma 由大到小，例如 -9.0 在 -14.0 之前）
+        parsed_rungs.sort(key=lambda x: x["k_sigma"], reverse=True)
+        out["rungs"] = parsed_rungs
     return out
 
 
