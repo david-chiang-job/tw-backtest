@@ -147,6 +147,7 @@ def build_viewer_bundle(
             "kind": preset.kind,
             "equity": _round_list(res.equity, 2),
             "position": _round_list(res.position, 4),
+            "effective_leverage": _round_list(res.effective_leverage if getattr(res, "effective_leverage", None) is not None else res.position, 4),
             "trades": [asdict(t) for t in res.trades],
             "overlay_lines": res.overlay_lines,
             "sub_indicators": res.sub_indicators,
