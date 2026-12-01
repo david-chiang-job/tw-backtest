@@ -28,7 +28,6 @@ from .viewer_bundle import build_viewer_bundle, write_viewer_bundle
 from .viewer_config import load_portfolio_state, load_presets_dir, load_viewer_config
 from .report_html import write_report_html
 from .viewer_html import write_viewer_html
-from .viewer_server import CHILD_ENV_FLAG, run_with_code_watcher, serve_viewer
 
 WINDOW_HEAD = ["strategy", "kind", "start", "end", "cycle"]
 METRIC_NAMES = [f.name for f in fields(WindowMetrics)]
@@ -264,41 +263,6 @@ def cmd_report(a):
     print(f"已產出研究報告離線預覽：{out_html}")
 
 
-def cmd_serve(a):
-    if a.watch_code and os.environ.get(CHILD_ENV_FLAG) != "1":
-        child_argv = ["serve", "--config", a.config, "--host", a.host, "--port", str(a.port), "--no-watch-code"]
-        if a.data_dir:
-            child_argv.extend(["--data-dir", a.data_dir])
-        if a.presets_dir:
-            child_argv.extend(["--presets-dir", a.presets_dir])
-        if a.portfolio_state:
-            child_argv.extend(["--portfolio-state", a.portfolio_state])
-        if a.no_portfolio_state:
-            child_argv.append("--no-portfolio-state")
-        if a.refresh_cmd:
-            child_argv.extend(["--refresh-cmd", a.refresh_cmd])
-        if a.refresh_cwd:
-            child_argv.extend(["--refresh-cwd", a.refresh_cwd])
-        if a.open_browser:
-            child_argv.append("--open")
-        if a.quiet:
-            child_argv.append("--quiet")
-        return run_with_code_watcher(child_argv)
-    return serve_viewer(
-        a.config,
-        data_dir=a.data_dir,
-        presets_dir=a.presets_dir,
-        portfolio_state=None if a.no_portfolio_state else a.portfolio_state,
-        auto_portfolio_state=not a.no_portfolio_state,
-        host=a.host,
-        port=a.port,
-        open_browser=a.open_browser,
-        refresh_cmd=a.refresh_cmd,
-        refresh_cwd=a.refresh_cwd,
-        quiet=a.quiet,
-    )
-
-
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="twbacktest")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -320,20 +284,6 @@ def main(argv=None):
     v.add_argument("--portfolio-state", help="選填：外部投資組合現況檔 portfolio_state.toml 路徑（覆蓋設定檔）")
     v.add_argument("--bundle-out", help="選填：另存 ViewerBundle JSON 供除錯或外部整合")
     v.set_defaults(fn=cmd_viewer)
-    sv = sub.add_parser("serve", help="啟動本地即時重算伺服器，策略與現況修改後瀏覽器自動生效")
-    sv.add_argument("--config", required=True, help="viewer.toml 設定檔路徑")
-    sv.add_argument("--data-dir", help="覆蓋設定檔的 [data].dir（行情資料夾）")
-    sv.add_argument("--presets-dir", help="覆蓋設定檔的 [presets].dir（策略資料夾）")
-    sv.add_argument("--portfolio-state", help="選填：外部投資組合現況檔 portfolio_state.toml 路徑")
-    sv.add_argument("--no-portfolio-state", action="store_true", help="停用自動偵測 viewer.toml 同目錄之 portfolio_state.toml")
-    sv.add_argument("--host", default="127.0.0.1", help="監聽主機（預設：127.0.0.1）")
-    sv.add_argument("--port", type=int, default=8765, help="監聽埠號（預設：8765）")
-    sv.add_argument("--open", action="store_true", dest="open_browser", help="啟動後自動開啟瀏覽器")
-    sv.add_argument("--refresh-cmd", help="選填：網頁「更新行情」按鈕要執行的外部更新指令")
-    sv.add_argument("--refresh-cwd", help="選填：執行 --refresh-cmd 的工作目錄（預設為 viewer.toml 所在目錄）")
-    sv.add_argument("--no-watch-code", action="store_false", dest="watch_code", default=True, help="停用 twbacktest 原始碼變動自動重啟")
-    sv.add_argument("--quiet", action="store_true", help="減少 HTTP 存取日誌輸出")
-    sv.set_defaults(fn=cmd_serve)
     rp = sub.add_parser("report", help="依通用 ReportSpec JSON 產出與看盤同風格的離線互動研究報告 HTML")
     rp.add_argument("--spec", required=True, help="report_spec.json 路徑")
     rp.add_argument("--out", required=True, help="輸出離線 HTML 路徑")
