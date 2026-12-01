@@ -27,7 +27,7 @@ from urllib.parse import urlparse
 
 from . import synthetic
 from .config import ConfigError
-from .data import load_market
+from .data import list_csv_files, load_market, resolve_csv_source
 from .viewer_bundle import build_viewer_bundle
 from .viewer_config import load_portfolio_state, load_presets_dir, load_viewer_config
 from .viewer_html import render_viewer_html
@@ -45,15 +45,29 @@ def _stat_token(path: str | None) -> tuple[str, int, int] | None:
         return (os.path.abspath(path), -1, -1)
 
 
+def _data_stat_tokens(path: str) -> list[tuple[str, int, int]]:
+    resolved = resolve_csv_source(path)
+    if resolved is None:
+        return [_stat_token(path)]
+    if os.path.isdir(resolved):
+        try:
+            return [_stat_token(fp) for fp in list_csv_files(resolved)]
+        except Exception:
+            return [_stat_token(resolved)]
+    return [_stat_token(resolved)]
+
+
 def _resolve_volume_path(data_dir: str, volume_name: str | None) -> str | None:
     if volume_name:
         cand = os.path.join(data_dir, volume_name)
-        if os.path.isfile(cand):
-            return cand
+        resolved = resolve_csv_source(cand)
+        if resolved is not None:
+            return resolved
         raise OSError(f"找不到設定的成交量檔案：{cand}")
     default_vol = os.path.join(data_dir, synthetic.VOLUME_FILE)
-    if os.path.isfile(default_vol):
-        return default_vol
+    resolved = resolve_csv_source(default_vol)
+    if resolved is not None:
+        return resolved
     return None
 
 
@@ -159,10 +173,10 @@ class ViewerRuntime:
 
         ddir = info["data_dir"]
         if ddir:
-            parts.append(_stat_token(os.path.join(ddir, info["price_name"])))
-            parts.append(_stat_token(os.path.join(ddir, info["tr_name"])))
+            parts.extend(_data_stat_tokens(os.path.join(ddir, info["price_name"])))
+            parts.extend(_data_stat_tokens(os.path.join(ddir, info["tr_name"])))
             vname = info["vol_name"] or synthetic.VOLUME_FILE
-            parts.append(_stat_token(os.path.join(ddir, vname)))
+            parts.extend(_data_stat_tokens(os.path.join(ddir, vname)))
 
         raw = json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()[:16]
