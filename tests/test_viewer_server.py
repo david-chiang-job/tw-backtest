@@ -15,7 +15,8 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from twbacktest import synthetic
-from twbacktest.viewer_server import ViewerRuntime, make_viewer_server
+from twbacktest import viewer_html
+from twbacktest.viewer_server import ViewerRuntime, inject_live_server_ui, make_viewer_server
 
 
 def _write_demo_workspace(root: Path) -> tuple[Path, Path, Path]:
@@ -264,6 +265,8 @@ band = [0.1, 0.9]
                 thread.join(timeout=3)
 
 
+
+
 class TestViewerServerYearlyShard(unittest.TestCase):
     def test_fingerprint_changes_when_yearly_shard_csv_updated(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -288,6 +291,34 @@ class TestViewerServerYearlyShard(unittest.TestCase):
             )
             fp2 = rt.compute_fingerprint()
             self.assertNotEqual(fp1, fp2)
+
+
+class TestInjectLiveServerUI(unittest.TestCase):
+    def test_inject_applies_all_anchors_and_preserves_theme_and_stale_banner(self) -> None:
+        html = inject_live_server_ui(viewer_html._HTML_TEMPLATE)
+        # CSS 注入於 </style> 之前
+        self.assertIn(".live-controls {", html)
+        self.assertIn(".live-error-banner {", html)
+        # 控制列注入於 header 內且保留深色模式切換鈕
+        self.assertIn('id="btn-theme"', html)
+        self.assertIn('id="btn-live-toggle"', html)
+        self.assertIn('id="btn-refresh-data"', html)
+        self.assertIn('id="btn-export-html"', html)
+        self.assertLess(html.index('id="btn-theme"'), html.index('id="live-controls"'))
+        self.assertLess(html.index('id="live-controls"'), html.index("</header>"))
+        # 錯誤橫幅、可重賦值 BUNDLE/N、熱重整重跑 stale banner 與啟動呼叫
+        self.assertIn('id="live-error-banner"', html)
+        self.assertIn('let BUNDLE = JSON.parse(document.getElementById("viewer-bundle").textContent);', html)
+        self.assertIn("let N = BUNDLE.prices.dates.length;", html)
+        self.assertIn("function applyBundle(newBundle)", html)
+        self.assertIn("populateHeader(true);\n    initStaleBanner();", html)
+        self.assertIn("initStaleBanner();\n  attachChartInteraction", html)
+        self.assertIn("renderAll();\n  initLiveServerMode();\n})();", html)
+
+    def test_inject_raises_value_error_when_anchor_missing(self) -> None:
+        with self.assertRaises(ValueError) as ctx:
+            inject_live_server_ui("<html><body>minimal</body></html>")
+        self.assertIn("css", str(ctx.exception))
 
 
 if __name__ == "__main__":

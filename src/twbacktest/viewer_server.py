@@ -255,7 +255,7 @@ class ViewerRuntime:
             }
 
 
-_LIVE_CSS = """  .bucket-holdings { font-family: var(--mono); font-size: 12px; color: #334155; }
+_LIVE_CSS = """
   .live-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .live-badge { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; padding: 4px 9px; border-radius: 999px; background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; cursor: pointer; }
   .live-badge.paused { background: #f1f5f9; color: #475569; border-color: #cbd5e1; }
@@ -263,7 +263,7 @@ _LIVE_CSS = """  .bucket-holdings { font-family: var(--mono); font-size: 12px; c
   .live-error-banner { display: none; background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; border-radius: 10px; padding: 10px 14px; font-size: 13px; white-space: pre-wrap; }
 </style>"""
 
-_LIVE_BUTTONS = """    <button id="btn-export">匯出 SVG</button>
+_LIVE_BUTTONS = """
     <div class="live-controls" id="live-controls">
       <button id="btn-live-toggle" class="live-badge" title="切換檔案變動自動重整">● 自動重整</button>
       <button id="btn-refresh-data" style="display:none;" title="抓取最新行情並重算">更新行情</button>
@@ -330,6 +330,7 @@ _LIVE_INIT_REPLACE = """  function populateHeader(preserveSelection = false) {
     N = BUNDLE.prices.dates.length;
     state.selectedTradeIdx = null;
     populateHeader(true);
+    initStaleBanner();
     renderAll();
     window.scrollTo(0, scrollY);
   }
@@ -338,7 +339,8 @@ _LIVE_INIT_REPLACE = """  function populateHeader(preserveSelection = false) {
     populateHeader(false);
     const sel = $("strategy-select");"""
 
-_LIVE_BOOT_REPLACE = r"""  function initLiveServerMode() {
+_LIVE_BOOT_REPLACE = r"""
+  function initLiveServerMode() {
     const btnToggle = $("btn-live-toggle");
     const btnRefresh = $("btn-refresh-data");
     const btnExportHtml = $("btn-export-html");
@@ -444,12 +446,15 @@ _LIVE_BOOT_REPLACE = r"""  function initLiveServerMode() {
     setInterval(pollVersion, 1500);
   }
 
-  initHeader();
-  attachChartInteraction($("main-svg"));
-  attachChartInteraction($("sub-svg"));
   renderAll();
   initLiveServerMode();
 })();"""
+
+
+def _replace_once(html: str, anchor: str, replacement: str, label: str) -> str:
+    if anchor not in html:
+        raise ValueError(f"inject_live_server_ui 找不到注入錨點：{label}")
+    return html.replace(anchor, replacement, 1)
 
 
 def inject_live_server_ui(offline_html: str) -> str:
@@ -458,25 +463,19 @@ def inject_live_server_ui(offline_html: str) -> str:
     /export.html 仍直接回傳未注入之純離線單檔 HTML，確保零相依離線體驗不變。
     """
     out = offline_html
-    out = out.replace(
-        "  .bucket-holdings { font-family: var(--mono); font-size: 12px; color: #334155; }\n</style>",
-        _LIVE_CSS,
-        1,
-    )
-    out = out.replace(
-        '    <button id="btn-export">匯出 SVG</button>\n  </div>\n</header>',
-        _LIVE_BUTTONS,
-        1,
-    )
-    out = out.replace(
+    out = _replace_once(out, "\n</style>", _LIVE_CSS, "css")
+    out = _replace_once(out, "\n  </div>\n</header>", _LIVE_BUTTONS, "header_buttons")
+    out = _replace_once(
+        out,
         '<main class="container">\n  <section class="card strategy-banner" id="strategy-banner"></section>',
         '<main class="container">\n  <div class="live-error-banner" id="live-error-banner"></div>\n  <section class="card strategy-banner" id="strategy-banner"></section>',
-        1,
+        "error_banner",
     )
-    out = out.replace(
+    out = _replace_once(
+        out,
         '  const BUNDLE = JSON.parse(document.getElementById("viewer-bundle").textContent);\n  const N = BUNDLE.prices.dates.length;',
         '  let BUNDLE = JSON.parse(document.getElementById("viewer-bundle").textContent);\n  let N = BUNDLE.prices.dates.length;',
-        1,
+        "bundle_vars",
     )
     init_orig = """  function initHeader() {
     $("meta-info").textContent = `${BUNDLE.meta.start_date} ~ ${BUNDLE.meta.end_date} (${N} 交易日)`;
@@ -510,13 +509,8 @@ def inject_live_server_ui(offline_html: str) -> str:
       state.viewStart = Math.max(0, Math.min(N - 1, rep.as_of_index - 20));
       state.viewEnd = N - 1;
     }"""
-    out = out.replace(init_orig, _LIVE_INIT_REPLACE, 1)
-    boot_orig = """  initHeader();
-  attachChartInteraction($("main-svg"));
-  attachChartInteraction($("sub-svg"));
-  renderAll();
-})();"""
-    out = out.replace(boot_orig, _LIVE_BOOT_REPLACE, 1)
+    out = _replace_once(out, init_orig, _LIVE_INIT_REPLACE, "init_header")
+    out = _replace_once(out, "\n  renderAll();\n})();", _LIVE_BOOT_REPLACE, "boot")
     return out
 
 
