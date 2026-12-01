@@ -352,6 +352,8 @@ SVG 只從這四份檔畫成，所以也能不重跑回測重畫：
 twbacktest viewer --config <viewer.toml> [--data-dir <行情資料夾>] [--presets-dir <策略資料夾>] [--output <輸出.html>] [--portfolio-state <portfolio_state.toml>] [--bundle-out <ViewerBundle.json>]
 ```
 
+> **行情過期提醒**：頁面開啟時會以 Asia/Taipei 時間推算預期最新交易日（平日 17:30 後為當天，否則為最近的平日，不處理國定假日）；若資料最後一天更早，頂部顯示醒目橫幅，未過期則不顯示。
+
 > **提醒**：請將自己的 `viewer.toml`、真實行情 CSV、私人 `presets/*.toml` 與產出 HTML 放於本 repo 外部，不要提交進公開儲存庫。
 
 ### 輸入契約（`viewer.toml` 與獨立 Preset TOML）

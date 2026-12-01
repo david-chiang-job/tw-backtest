@@ -159,6 +159,12 @@ class ViewerDecoupledBundleTest(unittest.TestCase):
         self.assertNotIn("cdn.", out.lower())
         embedded = _extract_embedded_bundle(out)
         self.assertEqual(embedded["strategies"][0]["id"], "min_strat")
+        # 行情過期提醒：容器（預設隱藏、位於頂欄前）、判斷函式與啟動呼叫都要在
+        self.assertIn('id="stale-banner"', out)
+        self.assertIn("function staleExpectedDate(", out)
+        self.assertIn("initStaleBanner();", out)
+        self.assertLess(out.index('id="stale-banner"'), out.index('<header class="topbar">'))
+        self.assertRegex(out, r'id="stale-banner"[^>]*hidden')
 
     def test_validate_rejects_bad_bundle(self):
         with self.assertRaises(ValueError):

@@ -85,6 +85,16 @@ body {
   align-items: center;
   justify-content: space-between;
 }
+.stale-banner {
+  background: #fef3c7;
+  color: #78350f;
+  border-bottom: 2px solid var(--warn);
+  padding: 10px 20px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.stale-banner[hidden] { display: none; }
+[data-theme="dark"] .stale-banner { background: #78350f; color: #fef3c7; border-bottom-color: #fbbf24; }
 .brand {
   display: flex;
   align-items: baseline;
@@ -445,6 +455,7 @@ table.trades tbody tr.selected { background: var(--row-sel); }
 </style>
 </head>
 <body>
+<div id="stale-banner" class="stale-banner" role="alert" hidden></div>
 <header class="topbar">
   <div class="brand">
     <h1 id="page-title">__TITLE__</h1>
@@ -711,6 +722,34 @@ table.trades tbody tr.selected { background: var(--row-sel); }
     const ri = i - s.replay.as_of_index;
     const arr = s.replay.effective_leverage || s.replay.position;
     return (ri >= 0 && ri < arr.length) ? arr[ri] : null;
+  }
+
+  // 行情過期判斷（純函式）：回傳預期最新交易日 "YYYY-MM-DD"；資料夠新或輸入無效回傳 null。
+  // 以 Asia/Taipei（UTC+8）計：平日 17:30 後預期為今天，否則往前找最近平日；不處理國定假日。
+  function staleExpectedDate(endDate, now) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(endDate || ""))) return null;
+    const tp = new Date(now.getTime() + 8 * 3600 * 1000);
+    let day = Date.UTC(tp.getUTCFullYear(), tp.getUTCMonth(), tp.getUTCDate());
+    const afterClose = tp.getUTCHours() * 60 + tp.getUTCMinutes() >= 17 * 60 + 30;
+    const isWeekday = (t) => { const w = new Date(t).getUTCDay(); return w >= 1 && w <= 5; };
+    if (!(isWeekday(day) && afterClose)) {
+      day -= 86400000;
+      while (!isWeekday(day)) day -= 86400000;
+    }
+    const expected = new Date(day).toISOString().slice(0, 10);
+    return String(endDate) < expected ? expected : null;
+  }
+
+  function initStaleBanner() {
+    const expected = staleExpectedDate(BUNDLE.meta.end_date, new Date());
+    const el = $("stale-banner");
+    if (!el) return;
+    if (expected) {
+      el.textContent = `行情資料停在 ${BUNDLE.meta.end_date}，預期應有 ${expected} 的盤後資料（遇國定假日可忽略）`;
+      el.hidden = false;
+    } else {
+      el.hidden = true;
+    }
   }
 
   function initHeader() {
@@ -1673,6 +1712,7 @@ table.trades tbody tr.selected { background: var(--row-sel); }
   }
 
   initHeader();
+  initStaleBanner();
   attachChartInteraction($("main-svg"));
   attachChartInteraction($("sub-svg"));
   renderAll();
