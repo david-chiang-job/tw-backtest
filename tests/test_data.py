@@ -154,5 +154,60 @@ class LoadMarketChecks(unittest.TestCase):
                 load_volume(bad)
 
 
+class YearlyShardedDataTests(unittest.TestCase):
+    def test_load_market_from_yearly_directories_and_csv_fallback(self):
+        with tempfile.TemporaryDirectory() as d:
+            for sub, files in {
+                "taiex": {
+                    "2024.csv": "date,open,high,low,close\n2024-12-30,100,105,99,104\n2024-12-31,104,106,103,105\n",
+                    "2025.csv": "date,open,high,low,close\n2025-01-02,105,108,104,107\n",
+                },
+                "taiex-total-return": {
+                    "2024.csv": "date,close\n2024-12-30,208\n2024-12-31,210\n",
+                    "2025.csv": "date,close\n2025-01-02,214\n",
+                },
+                "taiex-volume": {
+                    "2024.csv": "date,volume,turnover,transactions\n2024-12-30,1000,2000,300\n2024-12-31,1100,2100,310\n",
+                    "2025.csv": "date,volume,turnover,transactions\n2025-01-02,1200,2200,320\n",
+                },
+            }.items():
+                os.makedirs(os.path.join(d, sub), exist_ok=True)
+                for fn, body in files.items():
+                    with open(os.path.join(d, sub, fn), "w", encoding="utf-8", newline="") as f:
+                        f.write(body)
+
+            # Direct directory paths
+            m_dir = load_market(
+                os.path.join(d, "taiex"),
+                os.path.join(d, "taiex-total-return"),
+                volume=os.path.join(d, "taiex-volume"),
+            )
+            # Legacy .csv paths automatically fall back to <stem>/ directory
+            m_fb = load_market(
+                os.path.join(d, "taiex.csv"),
+                os.path.join(d, "taiex-total-return.csv"),
+                volume=os.path.join(d, "taiex-volume.csv"),
+            )
+            self.assertEqual(len(m_dir.dates), 3)
+            self.assertEqual(m_dir.price_index.name, "taiex/")
+            self.assertEqual(m_dir.price_index.start, "2024-12-30")
+            self.assertEqual(m_dir.price_index.end, "2025-01-02")
+            self.assertEqual(m_dir.price_index.sha256, m_fb.price_index.sha256)
+            self.assertAlmostEqual(float(m_fb.close[-1]), 214.0)
+            self.assertAlmostEqual(float(m_fb.volume[-1]), 1200.0)
+
+    def test_yearly_directory_rejects_mismatched_year_row(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "taiex"), exist_ok=True)
+            os.makedirs(os.path.join(d, "taiex-total-return"), exist_ok=True)
+            with open(os.path.join(d, "taiex", "2024.csv"), "w", encoding="utf-8") as f:
+                f.write("date,open,high,low,close\n2025-01-02,100,105,99,104\n")
+            with open(os.path.join(d, "taiex-total-return", "2024.csv"), "w", encoding="utf-8") as f:
+                f.write("date,close\n2024-12-30,208\n")
+            with self.assertRaises(DataError) as ctx:
+                load_market(os.path.join(d, "taiex"), os.path.join(d, "taiex-total-return"))
+            self.assertIn("不屬於年份 2024", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

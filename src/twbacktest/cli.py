@@ -19,7 +19,7 @@ import numpy as np
 from . import synthetic
 from .charts import write_charts
 from .config import ConfigError, load_config, shared_run
-from .data import load_market
+from .data import load_market, resolve_csv_source
 from .grid import expand
 from .kernel import Accounts
 from .runner import run_strategies
@@ -239,14 +239,16 @@ def cmd_viewer(a):
     vol_path = None
     if vcfg.data.volume:
         cand = os.path.join(vcfg.data.dir, vcfg.data.volume)
-        if os.path.isfile(cand):
-            vol_path = cand
+        resolved = resolve_csv_source(cand)
+        if resolved is not None:
+            vol_path = resolved
         else:
             raise OSError(f"找不到設定的成交量檔案：{cand}")
     else:
         default_vol = os.path.join(vcfg.data.dir, synthetic.VOLUME_FILE)
-        if os.path.isfile(default_vol):
-            vol_path = default_vol
+        resolved = resolve_csv_source(default_vol)
+        if resolved is not None:
+            vol_path = resolved
 
     market = load_market(price_path, tr_path, volume=vol_path)
     ps_cfg = load_portfolio_state(vcfg.portfolio_state) if vcfg.portfolio_state else None

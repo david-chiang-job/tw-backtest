@@ -264,5 +264,31 @@ band = [0.1, 0.9]
                 thread.join(timeout=3)
 
 
+class TestViewerServerYearlyShard(unittest.TestCase):
+    def test_fingerprint_changes_when_yearly_shard_csv_updated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = os.path.join(tmp, "data")
+            for sub, fn, body in [
+                ("taiex", "2026.csv", "date,open,high,low,close\n2026-01-02,100,105,99,104\n"),
+                ("taiex-total-return", "2026.csv", "date,close\n2026-01-02,208\n"),
+                ("taiex-volume", "2026.csv", "date,volume,turnover,transactions\n2026-01-02,1000,2000,300\n"),
+            ]:
+                os.makedirs(os.path.join(data_dir, sub), exist_ok=True)
+                Path(data_dir, sub, fn).write_text(body, encoding="utf-8")
+            presets_dir = os.path.join(tmp, "presets")
+            os.makedirs(presets_dir, exist_ok=True)
+            cfg_path = os.path.join(tmp, "viewer.toml")
+            Path(cfg_path).write_text('[data]\ndir = "data"\n', encoding="utf-8")
+
+            rt = ViewerRuntime(cfg_path, data_dir=data_dir, presets_dir=presets_dir, auto_portfolio_state=False)
+            fp1 = rt.compute_fingerprint()
+            Path(data_dir, "taiex", "2026.csv").write_text(
+                "date,open,high,low,close\n2026-01-02,100,105,99,104\n2026-01-05,104,106,103,105\n",
+                encoding="utf-8",
+            )
+            fp2 = rt.compute_fingerprint()
+            self.assertNotEqual(fp1, fp2)
+
+
 if __name__ == "__main__":
     unittest.main()
