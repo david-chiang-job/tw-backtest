@@ -105,6 +105,10 @@ class BucketStateInput:
     exited_once: bool = False
     armed: bool = False
     trough_close: float | None = None
+    signal_anchor: str | None = None
+    orphan_position_policy: str | None = None
+    signal_entry_price: float | None = None
+    signal_entry_date: str | None = None
 
 
 @dataclass(frozen=True)
@@ -132,12 +136,16 @@ class PortfolioStateConfig:
     cashflows: tuple[CashflowEvent, ...] = ()
     recurring_cashflow: RecurringCashflow | None = None
     source_path: str | None = None
+    signal_anchor: str = "inherit_strategy"
+    orphan_position_policy: str = "fallback_cost_basis"
 
 
 ENTRY_TYPES = ("ma_below", "drawdown_below", "drawdown_rebound", "rvol_ma_ladder", "band_rebalance")
 EXIT_TYPES = ("hold", "trailing_stop", "right_shoulder_breakdown", "ma_above", "gain_graduate")
 FILL_MODES = ("touch", "close_next_open")
 REBALANCE_MODES = ("none", "flow_only", "funnel_guardrail")
+SIGNAL_ANCHOR_MODES = ("inherit_strategy", "cost_basis", "manual")
+ORPHAN_POSITION_POLICIES = ("fallback_cost_basis", "immediate_trailing")
 CORE_CASH_MODES = ("wait_entry", "buy_now")
 CHECK_SCHEDULES = ("month_start", "payday", "daily")
 
@@ -774,12 +782,22 @@ def parse_portfolio_state(raw: dict, *, source_path: str | None = None) -> Portf
         "target_presets",
         "cashflows",
         "recurring_cashflow",
+        "signal_anchor",
+        "orphan_position_policy",
     }
     extra = set(raw) - known
     if extra:
         raise ConfigError(f"{where}：不認得的鍵 {sorted(extra)}")
 
     as_of = _check_iso_date(raw.get("as_of_date"), "as_of_date", where)
+
+    signal_anchor = raw.get("signal_anchor", "inherit_strategy")
+    if signal_anchor not in SIGNAL_ANCHOR_MODES:
+        raise ConfigError(f"{where}：signal_anchor 僅支援 {SIGNAL_ANCHOR_MODES}（目前 {signal_anchor!r}）")
+
+    orphan_policy = raw.get("orphan_position_policy", "fallback_cost_basis")
+    if orphan_policy not in ORPHAN_POSITION_POLICIES:
+        raise ConfigError(f"{where}：orphan_position_policy 僅支援 {ORPHAN_POSITION_POLICIES}（目前 {orphan_policy!r}）")
 
     has_simple = ("total_invested" in raw) or ("total_cash" in raw)
     has_buckets = "buckets" in raw
@@ -833,6 +851,8 @@ def parse_portfolio_state(raw: dict, *, source_path: str | None = None) -> Portf
         rec_cf = RecurringCashflow(amount=rc_amt, day_of_month=dom)
 
     if has_simple:
+        if signal_anchor == "manual":
+            raise ConfigError(f"{where}：簡易總額模式不可使用 signal_anchor = 'manual'，請改用 [[buckets]] 進階模式")
         if "total_invested" not in raw or "total_cash" not in raw:
             raise ConfigError(f"{where}：簡易總額模式須同時提供 total_invested 與 total_cash")
         tot_inv = _check_num(raw["total_invested"], "total_invested", where)
@@ -856,6 +876,8 @@ def parse_portfolio_state(raw: dict, *, source_path: str | None = None) -> Portf
             cashflows=tuple(cashflows),
             recurring_cashflow=rec_cf,
             source_path=source_path,
+            signal_anchor=signal_anchor,
+            orphan_position_policy=orphan_policy,
         )
 
     # advanced buckets mode
@@ -875,6 +897,10 @@ def parse_portfolio_state(raw: dict, *, source_path: str | None = None) -> Portf
         "exited_once",
         "armed",
         "trough_close",
+        "signal_anchor",
+        "orphan_position_policy",
+        "signal_entry_price",
+        "signal_entry_date",
     }
     parsed_bs: list[BucketStateInput] = []
     seen_names: set[str] = set()
@@ -927,6 +953,30 @@ def parse_portfolio_state(raw: dict, *, source_path: str | None = None) -> Portf
         tc_v = _check_num(item["trough_close"], "trough_close", bw) if ("trough_close" in item and item["trough_close"] is not None) else None
         if tc_v is not None and tc_v <= 0.0:
             raise ConfigError(f"{bw}：trough_close 必須 > 0")
+        bs_anchor = item.get("signal_anchor")
+        if bs_anchor is not None and bs_anchor not in SIGNAL_ANCHOR_MODES:
+            raise ConfigError(f"{bw}：signal_anchor 僅支援 {SIGNAL_ANCHOR_MODES}（目前 {bs_anchor!r}）")
+        bs_orphan = item.get("orphan_position_policy")
+        if bs_orphan is not None and bs_orphan not in ORPHAN_POSITION_POLICIES:
+            raise ConfigError(f"{bw}：orphan_position_policy 僅支援 {ORPHAN_POSITION_POLICIES}（目前 {bs_orphan!r}）")
+        has_sep = "signal_entry_price" in item and item["signal_entry_price"] is not None
+        has_sed = "signal_entry_date" in item and item["signal_entry_date"] is not None
+        if has_sep and has_sed:
+            raise ConfigError(f"{bw}：signal_entry_price 與 signal_entry_date 不可同時指定")
+        sep_v = _check_num(item["signal_entry_price"], "signal_entry_price", bw) if has_sep else None
+        if sep_v is not None and sep_v <= 0.0:
+            raise ConfigError(f"{bw}：signal_entry_price 必須 > 0")
+        sed_v = _check_iso_date(item["signal_entry_date"], "signal_entry_date", bw) if has_sed else None
+        if sed_v is not None and sed_v > as_of:
+            raise ConfigError(f"{bw}：signal_entry_date ({sed_v}) 不可晚於 as_of_date ({as_of})")
+        if has_sep or has_sed:
+            if bs_anchor is not None and bs_anchor != "manual":
+                raise ConfigError(f"{bw}：指定 signal_entry_price/signal_entry_date 時，signal_anchor 必須為 'manual'")
+            bs_anchor = "manual"
+        eff_anchor = bs_anchor if bs_anchor is not None else signal_anchor
+        has_holding = (inv_v is not None and inv_v > 0.0) or (units_v is not None and units_v > 0.0)
+        if eff_anchor == "manual" and has_holding and not (has_sep or has_sed):
+            raise ConfigError(f"{bw}：signal_anchor = 'manual' 且有持倉時，須指定 signal_entry_price 或 signal_entry_date")
         parsed_bs.append(
             BucketStateInput(
                 name=bname,
@@ -939,6 +989,10 @@ def parse_portfolio_state(raw: dict, *, source_path: str | None = None) -> Portf
                 exited_once=exited_once,
                 armed=armed,
                 trough_close=tc_v,
+                signal_anchor=bs_anchor,
+                orphan_position_policy=bs_orphan,
+                signal_entry_price=sep_v,
+                signal_entry_date=sed_v,
             )
         )
 
@@ -950,6 +1004,8 @@ def parse_portfolio_state(raw: dict, *, source_path: str | None = None) -> Portf
         cashflows=tuple(cashflows),
         recurring_cashflow=rec_cf,
         source_path=source_path,
+        signal_anchor=signal_anchor,
+        orphan_position_policy=orphan_policy,
     )
 
 
