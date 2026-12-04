@@ -1069,8 +1069,22 @@ table.trades tbody tr.selected { background: var(--row-sel); }
         ? `<div class="bucket-holdings">持倉 ${fmtNum(b.market_value, 0)} ｜ 現金 ${fmtNum(b.cash, 0)} ｜ 實際佔比 ${fmtPct(b.actual_weight, 1, false)}</div>`
         : "";
       const assumeNote = b.cost_assumed ? ` <span class="badge badge-amber">成本以基準日估算</span>` : "";
+      const anchorStatusMap = {
+        inherited: { text: "已接軌歷史買訊", cls: "badge-blue" },
+        manual: { text: "手動指定訊號基準", cls: "badge-blue" },
+        orphan_fallback_cost: { text: "過渡倉・策略空手（以成本起算）", cls: "badge-amber" },
+        orphan_immediate_trailing: { text: "過渡倉・策略空手（已啟動保本移動停利）", cls: "badge-amber" },
+      };
+      const anchorBadge = (b.signal_anchor_status && anchorStatusMap[b.signal_anchor_status])
+        ? ` <span class="badge ${anchorStatusMap[b.signal_anchor_status].cls}">${anchorStatusMap[b.signal_anchor_status].text}</span>`
+        : "";
+      const hasDistinctAnchor = (b.avg_cost != null && b.signal_entry_price != null && Math.abs(b.signal_entry_price - b.avg_cost) > 1e-4) || Boolean(anchorBadge);
+      const peakTxt = b.peak_close != null ? ` ｜ 波段高 ${fmtNum(b.peak_close)}` : "";
+      const anchorLine = hasDistinctAnchor && b.signal_entry_price != null
+        ? `<div class="bucket-cost">策略基準 ${fmtNum(b.signal_entry_price)}${peakTxt}${anchorBadge}</div>`
+        : "";
       const costLine = b.avg_cost != null
-        ? `<div class="bucket-cost">均價 ${fmtNum(b.avg_cost)} ｜ 未實現 <span class="${b.unrealized_return >= 0 ? "pos" : "neg"}">${fmtPct(b.unrealized_return)}</span>${assumeNote}</div>`
+        ? `<div class="bucket-cost">帳面均價 ${fmtNum(b.avg_cost)} ｜ 未實現 <span class="${b.unrealized_return >= 0 ? "pos" : "neg"}">${fmtPct(b.unrealized_return)}</span>${assumeNote}</div>${anchorLine}`
         : `<div class="bucket-cost">目前無持倉</div>`;
 
       const allConds = b.conditions || [];
