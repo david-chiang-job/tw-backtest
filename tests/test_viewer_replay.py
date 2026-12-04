@@ -375,3 +375,215 @@ def test_matched_exposure_baseline_for_leveraged_preset():
     assert abs(s0["metrics"]["baseline_max_drawdown"] - s0["baseline"]["metrics"]["max_drawdown"]) <= 1e-6
     expected_excess_pp = round((s0["metrics"]["total_return"] - s0["baseline"]["metrics"]["total_return"]) * 100.0, 2)
     assert abs(s0["metrics"]["excess_total_pp"] - expected_excess_pp) <= 0.05
+
+
+class SignalAnchorReplayContractTest(unittest.TestCase):
+    def _make_swing_preset(self):
+        return parse_preset(
+            {
+                "meta": {"id": "swing_anchor", "name": "波段訊號錨點測試"},
+                "buckets": [
+                    {
+                        "name": "波段桶",
+                        "weight": 1.0,
+                        "entry": {"type": "drawdown_rebound", "lookback": 20, "drawdown": -0.10, "rebound": 0.02, "fill": "touch"},
+                        "exit": {"type": "trailing_stop", "activate_gain": 0.15, "pullback": 0.08, "min_profit": 0.0, "fill": "touch"},
+                    }
+                ],
+            },
+            source_name="swing_anchor.toml",
+        )
+
+    def test_signal_anchor_inherit_strategy_preserves_buy_signal_and_zero_stop_loss(self):
+        # 0..29 橫盤 100 → 30..38 急跌至 85（啟動反彈監控）→ 39..42 反彈買進（~86.7）→ 43..59 漲至 112（+29%，已啟動移動停利）
+        # → 60 (as_of_date) 收 108；使用者在 108 帶 +1.8% 未實現（真實成本 ~106.09）進場
+        # → 61..62 跌至 102（低於 112*0.92=103.04，但低於真實成本 106.09，必須受零停損保護不賣）
+        # → 63..68 漲至 120（新高 120）→ 69..72 回落至 109（觸及 120*0.92=110.4 > 106.09，獲利賣出）
+        n = 75
+        dates = np.array([np.datetime64("2024-01-02") + np.timedelta64(i, "D") for i in range(n)])
+        close = np.full(n, 100.0, dtype=np.float64)
+        close[30:39] = np.linspace(100.0, 85.0, 9)
+        close[39] = 88.0
+        close[40:58] = np.linspace(90.0, 112.0, 18)
+        close[58] = 112.0
+        close[59] = 110.0
+        close[60] = 108.0
+        close[61:63] = [104.0, 102.0]
+        close[63:69] = np.linspace(105.0, 120.0, 6)
+        close[69:73] = [116.0, 110.0, 109.0, 109.0]
+        close[73:] = 109.0
+        open_ = close.copy()
+        high = close * 1.005
+        low = close * 0.995
+
+        preset = self._make_swing_preset()
+        mkt_at_asof = _synthetic_market_from_arrays(dates[:61], open_[:61], high[:61], low[:61], close[:61])
+        mkt_full = _synthetic_market_from_arrays(dates, open_, high, low, close)
+
+        # 預設 inherit_strategy：在 as_of_date 當天應已繼承歷史買訊與波段高點 112，且移動停利已啟動
+        ps_inherit = parse_portfolio_state(
+            {
+                "as_of_date": str(dates[60]),
+                "buckets": [{"name": "波段桶", "invested": 100_000.0, "cash": 0.0, "unrealized_return": 0.018}],
+            }
+        )
+        rep_asof = simulate_preset_replay(preset, mkt_at_asof, Account(), ViewerCosts(), ps_inherit)
+        tb_inh = rep_asof.tomorrow_signals["buckets"][0]
+        self.assertEqual(tb_inh["signal_anchor_status"], "inherited")
+        self.assertLess(tb_inh["signal_entry_price"], 92.0)
+        self.assertAlmostEqual(tb_inh["peak_close"], 112.0, places=2)
+        self.assertEqual(tb_inh["conditions"][0]["action"], "sell")
+        # 112 * 0.92 = 103.04 < 真實成本 ~106.09，明日觸發價應被零停損地板夾住不低於真實成本
+        self.assertGreaterEqual(tb_inh["conditions"][0]["trigger_price"], tb_inh["avg_cost"])
+
+        # 跑完整後段：61..62 跌到 102 不可虧損賣出，69..72 創高 120 回落到 110.4 才獲利賣出
+        rep_full = simulate_preset_replay(preset, mkt_full, Account(), ViewerCosts(), ps_inherit)
+        self.assertEqual(rep_full.rebalance_stats["loss_sells"], 0)
+        sells = [t for t in rep_full.trades if t.side == "sell"]
+        self.assertEqual(len(sells), 1)
+        self.assertGreater(sells[0].trade_return, 0.0)
+        self.assertGreaterEqual(sells[0].date, str(dates[69]))
+
+        # 對照組 cost_basis：以個人成本 ~106.09 起算，波段高為 108，尚未啟動移動停利
+        ps_cost = parse_portfolio_state(
+            {
+                "as_of_date": str(dates[60]),
+                "signal_anchor": "cost_basis",
+                "buckets": [{"name": "波段桶", "invested": 100_000.0, "cash": 0.0, "unrealized_return": 0.018}],
+            }
+        )
+        rep_cost = simulate_preset_replay(preset, mkt_at_asof, Account(), ViewerCosts(), ps_cost)
+        tb_cost = rep_cost.tomorrow_signals["buckets"][0]
+        self.assertEqual(tb_cost["signal_anchor_status"], "cost_basis")
+        self.assertAlmostEqual(tb_cost["signal_entry_price"], tb_cost["avg_cost"], places=2)
+        self.assertEqual(tb_cost["conditions"][0]["action"], "hold")
+
+    def test_signal_anchor_orphan_position_policies(self):
+        # 全程未觸發買訊（一路溫和上漲，策略在 as_of_date 為空手）
+        n = 90
+        dates = np.array([np.datetime64("2024-01-02") + np.timedelta64(i, "D") for i in range(n)])
+        close = np.full(n, 100.0, dtype=np.float64)
+        close[61:64] = [95.0, 94.0, 96.0]  # 跌破真實成本 ~98.04，驗證零停損
+        close[64:74] = np.linspace(98.0, 112.0, 10)  # 漲到 112
+        close[74:80] = [108.0, 102.5, 102.0, 102.0, 102.0, 102.0]  # 112*0.92=103.04 > 真實成本 98.04
+        close[80:] = 102.0
+        open_ = close.copy()
+        high = close * 1.005
+        low = close * 0.995
+        preset = self._make_swing_preset()
+        mkt_asof = _synthetic_market_from_arrays(dates[:61], open_[:61], high[:61], low[:61], close[:61])
+        mkt_full = _synthetic_market_from_arrays(dates, open_, high, low, close)
+
+        # fallback_cost_basis（預設）：標記過渡倉，尚未啟動移動停利
+        ps_fb = parse_portfolio_state(
+            {
+                "as_of_date": str(dates[60]),
+                "buckets": [{"name": "波段桶", "invested": 100_000.0, "cash": 0.0, "unrealized_return": 0.02}],
+            }
+        )
+        rep_fb = simulate_preset_replay(preset, mkt_asof, Account(), ViewerCosts(), ps_fb)
+        tb_fb = rep_fb.tomorrow_signals["buckets"][0]
+        self.assertEqual(tb_fb["signal_anchor_status"], "orphan_fallback_cost")
+        self.assertEqual(tb_fb["conditions"][0]["action"], "hold")
+
+        # immediate_trailing：直接啟動移動停利，跌破成本不賣、創高 112 回落至 103.04 獲利賣出
+        ps_imm = parse_portfolio_state(
+            {
+                "as_of_date": str(dates[60]),
+                "orphan_position_policy": "immediate_trailing",
+                "buckets": [{"name": "波段桶", "invested": 100_000.0, "cash": 0.0, "unrealized_return": 0.02}],
+            }
+        )
+        rep_imm_asof = simulate_preset_replay(preset, mkt_asof, Account(), ViewerCosts(), ps_imm)
+        tb_imm = rep_imm_asof.tomorrow_signals["buckets"][0]
+        self.assertEqual(tb_imm["signal_anchor_status"], "orphan_immediate_trailing")
+        self.assertEqual(tb_imm["conditions"][0]["action"], "sell")
+
+        rep_imm_full = simulate_preset_replay(preset, mkt_full, Account(), ViewerCosts(), ps_imm)
+        self.assertEqual(rep_imm_full.rebalance_stats["loss_sells"], 0)
+        sells = [t for t in rep_imm_full.trades if t.side == "sell"]
+        self.assertEqual(len(sells), 1)
+        self.assertGreater(sells[0].trade_return, 0.0)
+
+    def test_signal_anchor_manual_and_config_validation(self):
+        n = 65
+        dates = np.array([np.datetime64("2024-01-02") + np.timedelta64(i, "D") for i in range(n)])
+        close = np.full(n, 100.0, dtype=np.float64)
+        close[20] = 85.0
+        close[21:45] = np.linspace(86.0, 115.0, 24)
+        close[45:] = 108.0
+        open_ = close.copy()
+        high = close * 1.005
+        low = close * 0.995
+        mkt = _synthetic_market_from_arrays(dates, open_, high, low, close)
+        preset = self._make_swing_preset()
+
+        # manual by signal_entry_date：自動從 day 20 (85.0) 算至 as_of_date，波段高點自動抓到 115.0 並啟動移動停利
+        ps_date = parse_portfolio_state(
+            {
+                "as_of_date": str(dates[60]),
+                "buckets": [
+                    {
+                        "name": "波段桶",
+                        "invested": 100_000.0,
+                        "cash": 0.0,
+                        "unrealized_return": 0.01,
+                        "signal_entry_date": str(dates[20]),
+                    }
+                ],
+            }
+        )
+        rep_date = simulate_preset_replay(preset, mkt, Account(), ViewerCosts(), ps_date)
+        tb_d = rep_date.tomorrow_signals["buckets"][0]
+        self.assertEqual(tb_d["signal_anchor_status"], "manual")
+        self.assertAlmostEqual(tb_d["signal_entry_price"], 85.0, places=2)
+        self.assertAlmostEqual(tb_d["peak_close"], 115.0, places=2)
+        self.assertEqual(tb_d["conditions"][0]["action"], "sell")
+
+        # manual by signal_entry_price
+        ps_px = parse_portfolio_state(
+            {
+                "as_of_date": str(dates[60]),
+                "buckets": [
+                    {
+                        "name": "波段桶",
+                        "invested": 100_000.0,
+                        "cash": 0.0,
+                        "unrealized_return": 0.01,
+                        "signal_entry_price": 90.0,
+                    }
+                ],
+            }
+        )
+        rep_px = simulate_preset_replay(preset, mkt, Account(), ViewerCosts(), ps_px)
+        tb_p = rep_px.tomorrow_signals["buckets"][0]
+        self.assertEqual(tb_p["signal_anchor_status"], "manual")
+        self.assertAlmostEqual(tb_p["signal_entry_price"], 90.0, places=2)
+        self.assertEqual(tb_p["conditions"][0]["action"], "sell")
+
+        # Schema 拒絕測試（反向契約）
+        bad_cases = [
+            {"as_of_date": "2024-03-01", "total_invested": 100, "total_cash": 100, "signal_anchor": "invalid"},
+            {"as_of_date": "2024-03-01", "total_invested": 100, "total_cash": 100, "orphan_position_policy": "invalid"},
+            {"as_of_date": "2024-03-01", "total_invested": 100, "total_cash": 100, "signal_anchor": "manual"},
+            {
+                "as_of_date": "2024-03-01",
+                "buckets": [{"name": "A", "invested": 100, "signal_entry_price": 80.0, "signal_entry_date": "2024-02-01"}],
+            },
+            {
+                "as_of_date": "2024-03-01",
+                "buckets": [{"name": "A", "invested": 100, "signal_entry_date": "2024-03-05"}],
+            },
+            {
+                "as_of_date": "2024-03-01",
+                "buckets": [{"name": "A", "invested": 100, "signal_anchor": "manual"}],
+            },
+            {
+                "as_of_date": "2024-03-01",
+                "buckets": [{"name": "A", "invested": 100, "signal_anchor": "cost_basis", "signal_entry_price": 80.0}],
+            },
+        ]
+        for raw in bad_cases:
+            with self.subTest(raw=raw):
+                with self.assertRaises(ConfigError):
+                    parse_portfolio_state(raw)
