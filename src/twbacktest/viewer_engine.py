@@ -71,6 +71,8 @@ class BucketEndState:
     ladder_filled: tuple[bool, ...] = ()
     pending_next_open_amount: float | None = None
     bucket_equity_weight: float | None = None
+    signal_entry_price: float | None = None
+    signal_anchor_status: str | None = None
 
 
 @dataclass
@@ -1664,10 +1666,11 @@ def compute_bucket_tomorrow(bucket: BucketSpec, market, state: BucketEndState) -
             fill_mode = ex.get("fill", "touch")
             exec_mode = "intraday_touch" if fill_mode == "touch" else "close_confirm"
             exec_label = "盤中觸價（可盤前預掛）" if fill_mode == "touch" else "收盤確認（次日開盤成交）"
-            cur_ur = (last_close / avg_cost - 1.0) if (avg_cost and avg_cost > 0 and abs(bucket.leverage - 1.0) <= 1e-12) else None
-            # For 1x, exact trigger is avg_cost * (1 + tg); for leveraged bucket, pct distance approximated via / leverage
-            if abs(bucket.leverage - 1.0) <= 1e-12 and avg_cost and avg_cost > 0:
-                trig_p = avg_cost * (1.0 + tg)
+            sig_ac = state.signal_entry_price if state.signal_entry_price is not None else avg_cost
+            if abs(bucket.leverage - 1.0) <= 1e-12 and sig_ac and sig_ac > 0:
+                trig_p = sig_ac * (1.0 + tg)
+                if min_profit is not None and avg_cost and avg_cost > 0:
+                    trig_p = max(trig_p, avg_cost * (1.0 + min_profit))
                 pct = trig_p / last_close - 1.0
             else:
                 trig_p = None
@@ -1688,13 +1691,20 @@ def compute_bucket_tomorrow(bucket: BucketSpec, market, state: BucketEndState) -
             exec_label = "盤中觸價（可盤前預掛）" if fill_mode == "touch" else "收盤確認（次日開盤成交）"
             ag = float(ex["activate_gain"])
             pb = float(ex["pullback"])
+            sig_ac = state.signal_entry_price if state.signal_entry_price is not None else avg_cost
             pk = max(state.peak_close or last_close, last_close)
-            is_active = state.trailing_active or (pk >= avg_cost * (1.0 + ag))
+            is_active = state.trailing_active or (pk >= sig_ac * (1.0 + ag))
             if is_active:
-                stop_p = pk * (1.0 - pb)
-                if min_profit is not None:
-                    stop_p = max(stop_p, avg_cost * (1.0 + min_profit))
+                raw_stop_p = pk * (1.0 - pb)
+                floor_p = (avg_cost * (1.0 + min_profit)) if min_profit is not None else None
+                stop_p = max(raw_stop_p, floor_p) if floor_p is not None else raw_stop_p
+                clamped_by_floor = floor_p is not None and floor_p > raw_stop_p + 1e-9
                 pct = stop_p / last_close - 1.0
+                floor_note = (
+                    f"受零停損保本底線保護（回落線 {raw_stop_p:,.2f} 低於成本保本線 {floor_p:,.2f}）"
+                    if clamped_by_floor
+                    else None
+                )
                 conditions.append({
                     "action": "sell",
                     "label": f"移動停利（高點回落 {pb * 100:.1f}%）",
@@ -1702,12 +1712,13 @@ def compute_bucket_tomorrow(bucket: BucketSpec, market, state: BucketEndState) -
                     "execution_label": exec_label,
                     "trigger_price": round(stop_p, 2),
                     "pct_from_close": round(pct, 6),
-                    "volume_note": None,
+                    "volume_note": floor_note,
                     "summary": f"移動停利已啟動（波段高 {pk:,.2f}），明日跌至 {stop_p:,.2f}（{pct * 100:+.2f}%）賣出。",
                 })
             else:
-                act_p = avg_cost * (1.0 + ag)
+                act_p = sig_ac * (1.0 + ag)
                 pct = act_p / last_close - 1.0
+                anchor_lbl = f"策略基準 {sig_ac:,.2f}" if abs(sig_ac - avg_cost) > 1e-6 else f"成本 {avg_cost:,.2f}"
                 conditions.append({
                     "action": "hold",
                     "label": f"尚未啟動移動停利（需先漲至 +{ag * 100:.1f}%）",
@@ -1716,7 +1727,7 @@ def compute_bucket_tomorrow(bucket: BucketSpec, market, state: BucketEndState) -
                     "trigger_price": round(act_p, 2),
                     "pct_from_close": round(pct, 6),
                     "volume_note": None,
-                    "summary": f"成本 {avg_cost:,.2f}，需先收盤漲至 {act_p:,.2f}（{pct * 100:+.2f}%）才啟動移動停利。",
+                    "summary": f"{anchor_lbl}，需先收盤漲至 {act_p:,.2f}（{pct * 100:+.2f}%）才啟動移動停利。",
                 })
         elif ex_type == "ma_above":
             fill_mode = ex.get("fill", "touch")
@@ -1817,6 +1828,9 @@ def compute_bucket_tomorrow(bucket: BucketSpec, market, state: BucketEndState) -
         "state_label": state_label_map[state.state],
         "avg_cost": round(state.avg_cost, 2) if state.avg_cost is not None else None,
         "unrealized_return": round(last_close / state.avg_cost - 1.0, 6) if state.avg_cost else None,
+        "signal_entry_price": round(state.signal_entry_price, 2) if state.signal_entry_price is not None else None,
+        "peak_close": round(state.peak_close, 2) if state.peak_close is not None else None,
+        "signal_anchor_status": state.signal_anchor_status,
         "conditions": conditions,
     }
 
