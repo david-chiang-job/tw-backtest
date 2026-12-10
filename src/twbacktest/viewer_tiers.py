@@ -9,6 +9,7 @@ from .grid import IndicatorCache, Strategy, tier_trigger
 from .kernel import cash_growth, run_accounts_with_fills
 from .signals import build_signals
 from .viewer_config import PresetConfig, ViewerCosts
+from .viewer_types import BucketEndState, SimulationResult, TradeRecord
 from .windows import Windows
 
 
@@ -22,8 +23,6 @@ def _rebuild_tiers_daily_series(
     s0: int,
 ) -> tuple[np.ndarray, np.ndarray, list, list[bool], float | None]:
     """依核心成交紀錄重建逐日淨值、持股水位、待命狀態與平均成本。"""
-    from .viewer_engine import TradeRecord
-
     n = len(market.close)
     growth = cash_growth(market.dates, account.cash_rate)
     equity = np.empty(n, dtype=np.float64)
@@ -196,8 +195,6 @@ def _build_tiers_tomorrow_signals(
     avg_cost: float | None,
 ) -> tuple:
     """反推各檔位 T+1 明日觸發價位並組裝 BucketEndState 與 tomorrow 字典。"""
-    from .viewer_engine import BucketEndState
-
     ext_close = np.append(market.close, float(market.close[-1]))
     ext_cache = IndicatorCache(ext_close)
     last_close = float(market.close[-1])
@@ -244,8 +241,6 @@ def _simulate_tiers(
     start_idx: int = 0,
 ):
     """以 tw-backtest 核心執行 [[tiers]] 策略，並反推明日觸發價位。"""
-    from .viewer_engine import SimulationResult
-
     cfg = preset.core_config
     strat = Strategy(cfg, {})
     n = len(market.close)

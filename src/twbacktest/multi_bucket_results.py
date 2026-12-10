@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from .multi_bucket import MultiBucketResult
-from .viewer_engine import BucketEndState, _OVERLAY_PALETTE, compute_bucket_tomorrow
+from .viewer_tomorrow import compute_bucket_tomorrow
+from .viewer_types import BucketEndState, _OVERLAY_PALETTE
 from .viewer_replay import enrich_tomorrow_bucket
 
 if TYPE_CHECKING:

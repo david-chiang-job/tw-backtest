@@ -26,6 +26,8 @@ from .viewer_config import (
     PresetConfig,
     ViewerCosts,
 )
+from .viewer_engine import _compute_metrics, run_baseline_series, simulate_preset
+from .viewer_types import DAYS_PER_YEAR, SimulationResult
 
 
 @dataclass
@@ -65,8 +67,6 @@ def run_matched_baseline_series(
     - 若任一桶含槓桿（例如 20% 2× + 80% 1× = 1.20×），起跑日開盤依各桶目標權重一次買滿對應
       1× / 合成槓桿標的並持有至期末，套用相同買入手續費與滑價，讓超額報酬與回撤比較落在同曝險基準。
     """
-    from .viewer_engine import DAYS_PER_YEAR, run_baseline_series
-
     if preset.kind == "tiers" or not preset.buckets:
         eq, m = run_baseline_series(market, account, costs, start_idx=start_idx)
         return eq, m, 1.0
@@ -278,8 +278,6 @@ def run_buckets_lockstep(
     portfolio_state: PortfolioStateConfig | None = None,
 ):
     """委派給 twbacktest.multi_bucket.run_multi_bucket 執行逐日同步多桶組合。"""
-    from .viewer_engine import SimulationResult
-
     spec = PortfolioSpec(
         buckets=preset.buckets,
         rebalance=preset.rebalance,
@@ -311,8 +309,6 @@ def simulate_preset_replay(
     view_start_idx: int = 0,
 ) -> ReplayResult | None:
     """依外部 portfolio_state.toml 重播單一 Preset；不相容時回傳 None。"""
-    from .viewer_engine import _compute_metrics
-
     if preset.kind == "tiers":
         return None
     if portfolio_state.target_presets and preset.meta.id not in portfolio_state.target_presets:
@@ -336,7 +332,6 @@ def simulate_preset_replay(
     replay_dates = market.dates[as_of_raw_idx:]
     init_cap = float(extra["initial_total"])
     base_acc = Account(cash=init_cap if init_cap > 0.0 else acc.cash, cash_rate=acc.cash_rate)
-    from .viewer_engine import run_baseline_series
     b_eq, b_metrics, b_exp = run_matched_baseline_series(preset, market, base_acc, cst, start_idx=as_of_raw_idx)
     b_label = f"同曝險 {b_exp:.2f}× All-in" if abs(b_exp - 1.0) > 1e-4 else "1× 不曝險 All-in"
     b1_eq, b1_metrics = run_baseline_series(market, base_acc, cst, start_idx=as_of_raw_idx)
@@ -394,8 +389,6 @@ def simulate_preset_full(
     start_idx: int = 0,
 ):
     """全期模擬派發：含槓桿或導流再平衡時走逐日同步引擎，其餘沿用核心並補齊明日預估金額。"""
-    from .viewer_engine import simulate_preset
-
     acc = preset.account or default_account
     cst = preset.costs or default_costs
     if preset.kind != "tiers":
