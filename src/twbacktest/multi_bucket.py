@@ -23,6 +23,7 @@ from .viewer_config import (
     RebalanceSpec,
     ViewerCosts,
 )
+from .viewer_series import _precompute_bucket_series
 
 
 @dataclass(frozen=True)
@@ -447,7 +448,6 @@ def _init_sim_state(
     portfolio_state: PortfolioStateConfig | None,
 ) -> _SimState:
     """建立並初始化單視窗多桶模擬狀態（含預計算序列、重播狀態與現金流排程）。"""
-    from .viewer_engine import _precompute_bucket_series
     from .viewer_replay import _build_cashflow_schedule, _build_check_mask, align_as_of_date
 
     n = len(market.close)

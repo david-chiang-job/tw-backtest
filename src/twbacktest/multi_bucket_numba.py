@@ -25,6 +25,7 @@ from .multi_bucket_numba_steps import (
     _nb_sweep_excess_cash,
     _nb_touch_bounds,
 )
+from .viewer_series import _precompute_bucket_series
 from .windows import Windows
 
 
@@ -298,7 +299,6 @@ def run_multi_bucket_windows(
     threads: int | None = None,
 ) -> BatchMultiBucketResult:
     """以 Numba 平行核心批次評估多桶組合於所有滾動視窗之績效（與 run_multi_bucket 逐筆 0 誤差）。"""
-    from .viewer_engine import _precompute_bucket_series
     from .viewer_replay import _build_check_mask
 
     n = len(market.close)
