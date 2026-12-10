@@ -9,6 +9,9 @@ import numpy as np
 
 from .kernel import cash_growth
 from .viewer_config import BucketSpec, ViewerCosts
+from .viewer_series import _precompute_bucket_series, _touch_bounds
+from .viewer_tomorrow import compute_bucket_tomorrow
+from .viewer_types import BucketEndState, TradeRecord, _OVERLAY_PALETTE
 
 
 @dataclass
@@ -70,8 +73,6 @@ def _record_trade(
     trade_ret: float | None,
     pos_after: float,
 ) -> None:
-    from .viewer_engine import TradeRecord
-
     trades.append(
         TradeRecord(
             date=date_str,
@@ -513,8 +514,6 @@ def _exit_trailing_stop(
     sell_line: np.ndarray,
     trades: list,
 ) -> None:
-    from .viewer_engine import _touch_bounds
-
     assert st.avg_cost is not None and st.peak_close is not None
     ex_fill = ex.get("fill", "touch")
     ex_band = tuple(ex.get("band", (0.10, 0.90)))
@@ -583,8 +582,6 @@ def _exit_ma_above(
     sell_line: np.ndarray,
     trades: list,
 ) -> None:
-    from .viewer_engine import _touch_bounds
-
     assert st.avg_cost is not None
     ex_fill = ex.get("fill", "touch")
     ex_band = tuple(ex.get("band", (0.10, 0.90)))
@@ -724,8 +721,6 @@ def _build_bucket_chart_series(
     cost_line: np.ndarray,
     color_idx: int,
 ) -> tuple[list[dict], list[dict]]:
-    from .viewer_engine import _OVERLAY_PALETTE
-
     c_buy = _OVERLAY_PALETTE[color_idx % len(_OVERLAY_PALETTE)]
     overlay_lines = []
     if np.any(np.isfinite(buy_line)):
@@ -776,8 +771,6 @@ def _build_bucket_chart_series(
 
 
 def _build_bucket_end_state(st: _BucketSimState, bucket: BucketSpec, position: np.ndarray, n: int):
-    from .viewer_engine import BucketEndState
-
     state_str = "holding" if st.units > 0.0 else ("armed" if st.armed_rebound else "flat")
     eff_pending_side = (
         "sell"
@@ -833,8 +826,6 @@ def _build_bucket_outputs(
     color_idx: int,
     s0: int,
 ) -> tuple:
-    from .viewer_engine import compute_bucket_tomorrow
-
     overlay_lines, sub_indicators = _build_bucket_chart_series(
         bucket.name, series, ex, buy_line, sell_line, cost_line, color_idx
     )
@@ -862,8 +853,6 @@ def _simulate_single_bucket(
     start_idx: int = 0,
 ) -> tuple:
     """模擬單一通用狀態機桶並反推明日條件。"""
-    from .viewer_engine import _precompute_bucket_series, _touch_bounds
-
     n = len(market.close)
     open_, high, low, close, dates = market.open, market.high, market.low, market.close, market.dates
     growth = cash_growth(dates, cash_rate)
