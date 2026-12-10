@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from .multi_bucket import leveraged_price_at, route_cash_underweight
-from .viewer_engine import TradeRecord, _touch_bounds
+from .viewer_series import _touch_bounds
+from .viewer_types import TradeRecord
 
 if TYPE_CHECKING:
     from .multi_bucket import _SimState
