@@ -34,6 +34,145 @@ def _round_list(arr: np.ndarray, digits: int = 2) -> list[float | None]:
     return [round(float(v), digits) if np.isfinite(v) else None for v in arr]
 
 
+def _resolve_start_idx(viewer_config: ViewerConfig, presets: list[PresetConfig], market: Market) -> int:
+    if viewer_config.start_date == "auto":
+        warmup = max((preset_warmup_days(p) for p in presets), default=0)
+        return min(warmup, len(market.dates) - 1)
+    if viewer_config.start_date:
+        dates_str = [str(d) for d in market.dates]
+        for idx_d, ds in enumerate(dates_str):
+            if ds >= viewer_config.start_date:
+                return idx_d
+        raise ValueError(
+            f"start_date ({viewer_config.start_date}) 晚於資料最後交易日 ({dates_str[-1]})"
+        )
+    return 0
+
+
+def _build_portfolio_state_meta(market: Market, portfolio_state: PortfolioStateConfig | None) -> dict | None:
+    if portfolio_state is None:
+        return None
+    _, aligned_d, shifted = align_as_of_date(market.dates, portfolio_state.as_of_date)
+    return {
+        "as_of_date_requested": portfolio_state.as_of_date,
+        "as_of_date_aligned": aligned_d,
+        "as_of_date_shifted": shifted,
+        "mode": portfolio_state.mode,
+        "has_cashflows": bool(portfolio_state.cashflows or portfolio_state.recurring_cashflow),
+    }
+
+
+def _build_strategy_baseline(
+    preset: PresetConfig,
+    market: Market,
+    viewer_config: ViewerConfig,
+    start_idx: int,
+    baseline_eq: np.ndarray,
+) -> tuple[np.ndarray, dict | None]:
+    eff_acc = preset.account or viewer_config.account
+    eff_costs = preset.costs or viewer_config.costs
+    has_lev_bucket = preset.kind != "tiers" and any(
+        abs(float(b.leverage) - 1.0) > 1e-12 or abs(float(b.annual_drag)) > 1e-12
+        for b in preset.buckets
+    )
+    if has_lev_bucket:
+        b_eq, b_metrics, b_exp = run_matched_baseline_series(
+            preset, market, eff_acc, eff_costs, start_idx=start_idx
+        )
+        strat_baseline = {
+            "exposure": round(b_exp, 4),
+            "label": f"同曝險 {b_exp:.2f}× All-in" if abs(b_exp - 1.0) > 1e-4 else "開場 All-in",
+            "equity": _round_list(b_eq, 2),
+            "metrics": b_metrics,
+        }
+        return b_eq, strat_baseline
+    if eff_acc == viewer_config.account and eff_costs == viewer_config.costs:
+        return baseline_eq, None
+    b_eq, _ = run_baseline_series(market, eff_acc, eff_costs, start_idx=start_idx)
+    return b_eq, None
+
+
+def _build_replay_dict(
+    preset: PresetConfig,
+    market: Market,
+    viewer_config: ViewerConfig,
+    portfolio_state: PortfolioStateConfig | None,
+    start_idx: int,
+) -> dict | None:
+    if portfolio_state is None:
+        return None
+    rep = simulate_preset_replay(
+        preset,
+        market,
+        viewer_config.account,
+        viewer_config.costs,
+        portfolio_state,
+        view_start_idx=start_idx,
+    )
+    if rep is None:
+        return None
+    raw_start = rep.as_of_index + start_idx
+    return {
+        "as_of_date_requested": rep.as_of_date_requested,
+        "as_of_date_aligned": rep.as_of_date_aligned,
+        "as_of_date_shifted": rep.as_of_date_shifted,
+        "as_of_index": int(rep.as_of_index),
+        "mode": rep.mode,
+        "initial_total": rep.initial_total,
+        "total_injected": rep.total_injected,
+        "dates": [str(d) for d in market.dates[raw_start:]],
+        "equity": _round_list(rep.equity, 2),
+        "position": _round_list(rep.position, 4),
+        "effective_leverage": _round_list(rep.effective_leverage, 4),
+        "trades": [asdict(t) for t in rep.trades],
+        "cashflow_events": rep.cashflow_events,
+        "bucket_snapshots": rep.bucket_snapshots,
+        "tomorrow_signals": rep.tomorrow_signals,
+        "metrics": rep.metrics,
+        "rebalance_stats": rep.rebalance_stats,
+        "baseline": rep.baseline,
+        "baseline_1x": rep.baseline_1x,
+    }
+
+
+def _build_strategy_entry(
+    preset: PresetConfig,
+    market: Market,
+    viewer_config: ViewerConfig,
+    view_dates: np.ndarray,
+    start_idx: int,
+    baseline_eq: np.ndarray,
+    portfolio_state: PortfolioStateConfig | None,
+) -> dict:
+    res = simulate_preset_full(preset, market, viewer_config.account, viewer_config.costs, start_idx=start_idx)
+    eff_acc = preset.account or viewer_config.account
+    b_eq, strat_baseline = _build_strategy_baseline(preset, market, viewer_config, start_idx, baseline_eq)
+    metrics = _compute_metrics(view_dates, res.equity, b_eq, res.position, res.trades, eff_acc.cash)
+    replay_dict = _build_replay_dict(preset, market, viewer_config, portfolio_state, start_idx)
+    eff_lev = res.effective_leverage if getattr(res, "effective_leverage", None) is not None else res.position
+    strat_entry = {
+        "id": preset.meta.id,
+        "name": preset.meta.name,
+        "group": preset.meta.group,
+        "description": preset.meta.description,
+        "status": preset.meta.status,
+        "kind": preset.kind,
+        "equity": _round_list(res.equity, 2),
+        "position": _round_list(res.position, 4),
+        "effective_leverage": _round_list(eff_lev, 4),
+        "trades": [asdict(t) for t in res.trades],
+        "overlay_lines": res.overlay_lines,
+        "sub_indicators": res.sub_indicators,
+        "metrics": metrics,
+        "tomorrow_signals": res.tomorrow_signals,
+    }
+    if strat_baseline is not None:
+        strat_entry["baseline"] = strat_baseline
+    if replay_dict is not None:
+        strat_entry["replay"] = replay_dict
+    return strat_entry
+
+
 def build_viewer_bundle(
     viewer_config: ViewerConfig,
     presets: list[PresetConfig],
@@ -44,127 +183,16 @@ def build_viewer_bundle(
 ) -> dict:
     """執行所有 Preset 並組裝標準 ViewerBundle JSON 字典。"""
     ts = generated_at or datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-    start_idx = 0
-    if viewer_config.start_date == "auto":
-        warmup = max((preset_warmup_days(p) for p in presets), default=0)
-        start_idx = min(warmup, len(market.dates) - 1)
-    elif viewer_config.start_date:
-        dates_str = [str(d) for d in market.dates]
-        found = None
-        for idx_d, ds in enumerate(dates_str):
-            if ds >= viewer_config.start_date:
-                found = idx_d
-                break
-        if found is None:
-            raise ValueError(
-                f"start_date ({viewer_config.start_date}) 晚於資料最後交易日 ({dates_str[-1]})"
-            )
-        start_idx = found
+    start_idx = _resolve_start_idx(viewer_config, presets, market)
     view_dates = market.dates[start_idx:]
     baseline_eq, baseline_metrics = run_baseline_series(
         market, viewer_config.account, viewer_config.costs, start_idx=start_idx
     )
-
-    ps_meta = None
-    if portfolio_state is not None:
-        _, aligned_d, shifted = align_as_of_date(market.dates, portfolio_state.as_of_date)
-        ps_meta = {
-            "as_of_date_requested": portfolio_state.as_of_date,
-            "as_of_date_aligned": aligned_d,
-            "as_of_date_shifted": shifted,
-            "mode": portfolio_state.mode,
-            "has_cashflows": bool(portfolio_state.cashflows or portfolio_state.recurring_cashflow),
-        }
-
-    strategies_out = []
-    for preset in presets:
-        res = simulate_preset_full(preset, market, viewer_config.account, viewer_config.costs, start_idx=start_idx)
-        eff_acc = preset.account or viewer_config.account
-        eff_costs = preset.costs or viewer_config.costs
-        has_lev_bucket = preset.kind != "tiers" and any(
-            abs(float(b.leverage) - 1.0) > 1e-12 or abs(float(b.annual_drag)) > 1e-12
-            for b in preset.buckets
-        )
-        strat_baseline = None
-        if has_lev_bucket:
-            b_eq, b_metrics, b_exp = run_matched_baseline_series(
-                preset, market, eff_acc, eff_costs, start_idx=start_idx
-            )
-            strat_baseline = {
-                "exposure": round(b_exp, 4),
-                "label": f"同曝險 {b_exp:.2f}× All-in" if abs(b_exp - 1.0) > 1e-4 else "開場 All-in",
-                "equity": _round_list(b_eq, 2),
-                "metrics": b_metrics,
-            }
-        elif eff_acc == viewer_config.account and eff_costs == viewer_config.costs:
-            b_eq = baseline_eq
-        else:
-            b_eq, _ = run_baseline_series(market, eff_acc, eff_costs, start_idx=start_idx)
-
-        metrics = _compute_metrics(view_dates, res.equity, b_eq, res.position, res.trades, eff_acc.cash)
-
-        replay_dict = None
-        if portfolio_state is not None:
-            rep = simulate_preset_replay(
-                preset,
-                market,
-                viewer_config.account,
-                viewer_config.costs,
-                portfolio_state,
-                view_start_idx=start_idx,
-            )
-            if rep is not None:
-                raw_start = rep.as_of_index + start_idx
-                rep_dates = [str(d) for d in market.dates[raw_start:]]
-                replay_dict = {
-                    "as_of_date_requested": rep.as_of_date_requested,
-                    "as_of_date_aligned": rep.as_of_date_aligned,
-                    "as_of_date_shifted": rep.as_of_date_shifted,
-                    "as_of_index": int(rep.as_of_index),
-                    "mode": rep.mode,
-                    "initial_total": rep.initial_total,
-                    "total_injected": rep.total_injected,
-                    "dates": rep_dates,
-                    "equity": _round_list(rep.equity, 2),
-                    "position": _round_list(rep.position, 4),
-                    "effective_leverage": _round_list(rep.effective_leverage, 4),
-                    "trades": [asdict(t) for t in rep.trades],
-                    "cashflow_events": rep.cashflow_events,
-                    "bucket_snapshots": rep.bucket_snapshots,
-                    "tomorrow_signals": rep.tomorrow_signals,
-                    "metrics": rep.metrics,
-                    "rebalance_stats": rep.rebalance_stats,
-                    "baseline": rep.baseline,
-                    "baseline_1x": rep.baseline_1x,
-                }
-
-        strat_entry = {
-            "id": preset.meta.id,
-            "name": preset.meta.name,
-            "group": preset.meta.group,
-            "description": preset.meta.description,
-            "status": preset.meta.status,
-            "kind": preset.kind,
-            "equity": _round_list(res.equity, 2),
-            "position": _round_list(res.position, 4),
-            "effective_leverage": _round_list(res.effective_leverage if getattr(res, "effective_leverage", None) is not None else res.position, 4),
-            "trades": [asdict(t) for t in res.trades],
-            "overlay_lines": res.overlay_lines,
-            "sub_indicators": res.sub_indicators,
-            "metrics": metrics,
-            "tomorrow_signals": res.tomorrow_signals,
-        }
-        if strat_baseline is not None:
-            strat_entry["baseline"] = strat_baseline
-        if replay_dict is not None:
-            strat_entry["replay"] = replay_dict
-        strategies_out.append(strat_entry)
-
-    sources = {
-        "price_index": asdict(market.price_index),
-        "total_return": asdict(market.total_return),
-        "volume": asdict(market.volume_source) if market.volume_source is not None else None,
-    }
+    ps_meta = _build_portfolio_state_meta(market, portfolio_state)
+    strategies_out = [
+        _build_strategy_entry(preset, market, viewer_config, view_dates, start_idx, baseline_eq, portfolio_state)
+        for preset in presets
+    ]
 
     meta_dict = {
         "generated_at": ts,
@@ -172,7 +200,11 @@ def build_viewer_bundle(
         "start_date": str(view_dates[0]),
         "end_date": str(view_dates[-1]),
         "trading_days": int(len(view_dates)),
-        "sources": sources,
+        "sources": {
+            "price_index": asdict(market.price_index),
+            "total_return": asdict(market.total_return),
+            "volume": asdict(market.volume_source) if market.volume_source is not None else None,
+        },
         "account": asdict(viewer_config.account),
         "costs": asdict(viewer_config.costs),
     }
