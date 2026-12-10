@@ -25,7 +25,9 @@ from twbacktest.viewer_config import (
     load_viewer_config,
     parse_preset,
 )
-from twbacktest.viewer_engine import BucketEndState, compute_bucket_tomorrow, simulate_preset
+from twbacktest.viewer_engine import simulate_preset
+from twbacktest.viewer_tomorrow import compute_bucket_tomorrow
+from twbacktest.viewer_types import BucketEndState
 from twbacktest.viewer_html import render_viewer_html
 from twbacktest.windows import Windows
 from tests.fixtures import extract_embedded_bundle
@@ -547,7 +549,7 @@ class ViewerZeroLookaheadAndCliTest(unittest.TestCase):
 
 class ViewerStartDateAndWarmupTest(unittest.TestCase):
     def test_rolling_high_prev_requires_full_lookback(self):
-        from twbacktest.viewer_engine import _rolling_high_prev
+        from twbacktest.viewer_series import _rolling_high_prev
 
         close = np.arange(1.0, 20.0, dtype=np.float64)
         rh = _rolling_high_prev(close, 5)
