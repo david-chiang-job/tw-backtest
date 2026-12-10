@@ -23,7 +23,6 @@ from .viewer_config import (
     RebalanceSpec,
     ViewerCosts,
 )
-from .windows import Windows
 
 
 @dataclass(frozen=True)
@@ -173,6 +172,364 @@ def _slice_market(market, end_len: int):
     )
 
 
+@dataclass
+class _SimState:
+    """單視窗多桶逐日模擬內部共用狀態容器。"""
+
+    spec: PortfolioSpec
+    market: object
+    n: int
+    m: int
+    open_: np.ndarray
+    high: np.ndarray
+    low: np.ndarray
+    close: np.ndarray
+    dates: np.ndarray
+    growth: np.ndarray
+    raw_bf: float
+    raw_sf: float
+    raw_tax: float
+    slip: float
+    bf: float
+    buckets: tuple[BucketSpec, ...]
+    reb: RebalanceSpec
+    target_w: np.ndarray
+    leverages: np.ndarray
+    drags: np.ndarray
+    bname_to_idx: dict[str, int]
+    series_list: list[dict]
+    nav_list: list[np.ndarray]
+    as_of_raw_idx: int
+    as_of_requested: str
+    as_of_aligned: str
+    as_of_shifted: bool
+    is_replay: bool
+    daily_cf_amt: dict[int, float]
+    daily_cf_notes: dict[int, list[str]]
+    check_mask: np.ndarray
+    band_check_masks: list[np.ndarray | None]
+    loop_start: int = 0
+    initial_total: float = 0.0
+    cash: np.ndarray = field(init=False)
+    units: np.ndarray = field(init=False)
+    avg_cost: list[float | None] = field(init=False)
+    signal_entry_price: list[float | None] = field(init=False)
+    signal_anchor_status: list[str | None] = field(init=False)
+    peak_close: list[float | None] = field(init=False)
+    trailing_active: list[bool] = field(init=False)
+    armed_rebound: list[bool] = field(init=False)
+    trough_close: list[float | None] = field(init=False)
+    has_exited_once: list[bool] = field(init=False)
+    pending_buy: list[bool] = field(init=False)
+    pending_buy_reason: list[str] = field(init=False)
+    pending_sell: list[bool] = field(init=False)
+    pending_sell_reason: list[str] = field(init=False)
+    pending_guardrail_sell: np.ndarray = field(init=False)
+    pending_buy_rungs: list[list[int]] = field(init=False)
+    ladder_filled: list[list[bool]] = field(init=False)
+    pending_band_rebal_side: list[str | None] = field(init=False)
+    pending_band_rebal_amt: np.ndarray = field(init=False)
+    cost_assumed: list[bool] = field(init=False)
+    total_equity: np.ndarray = field(init=False)
+    total_position: np.ndarray = field(init=False)
+    eff_leverage: np.ndarray = field(init=False)
+    buy_lines: list[np.ndarray] = field(init=False)
+    sell_lines: list[np.ndarray] = field(init=False)
+    cost_lines: list[np.ndarray] = field(init=False)
+    trades: list = field(default_factory=list)
+    cashflow_records: list[dict] = field(default_factory=list)
+    stage2_sweeps: int = 0
+    stage3_sells: int = 0
+    total_injected: float = 0.0
+    loss_sells: int = 0
+
+    def __post_init__(self) -> None:
+        self.loop_start = self.as_of_raw_idx
+        self.cash = np.zeros(self.m, dtype=np.float64)
+        self.units = np.zeros(self.m, dtype=np.float64)
+        self.avg_cost = [None] * self.m
+        self.signal_entry_price = [None] * self.m
+        self.signal_anchor_status = [None] * self.m
+        self.peak_close = [None] * self.m
+        self.trailing_active = [False] * self.m
+        self.armed_rebound = [False] * self.m
+        self.trough_close = [None] * self.m
+        self.has_exited_once = [False] * self.m
+        self.pending_buy = [False] * self.m
+        self.pending_buy_reason = [""] * self.m
+        self.pending_sell = [False] * self.m
+        self.pending_sell_reason = [""] * self.m
+        self.pending_guardrail_sell = np.zeros(self.m, dtype=np.float64)
+        self.pending_buy_rungs = [[] for _ in range(self.m)]
+        self.ladder_filled = [
+            [False] * len(b.entry["rungs"]) if b.entry["type"] == "rvol_ma_ladder" else []
+            for b in self.buckets
+        ]
+        self.pending_band_rebal_side = [None] * self.m
+        self.pending_band_rebal_amt = np.zeros(self.m, dtype=np.float64)
+        self.cost_assumed = [False] * self.m
+        self.total_equity = np.full(self.n, np.nan, dtype=np.float64)
+        self.total_position = np.full(self.n, np.nan, dtype=np.float64)
+        self.eff_leverage = np.full(self.n, np.nan, dtype=np.float64)
+        self.buy_lines = [np.full(self.n, np.nan, dtype=np.float64) for _ in range(self.m)]
+        self.sell_lines = [np.full(self.n, np.nan, dtype=np.float64) for _ in range(self.m)]
+        self.cost_lines = [np.full(self.n, np.nan, dtype=np.float64) for _ in range(self.m)]
+
+
+def _apply_replay_simple(st: _SimState, portfolio_state: PortfolioStateConfig) -> None:
+    """以 simple 模式依 fill_priority 分配重播基準日之持倉與現金。"""
+    tot_inv = float(portfolio_state.total_invested or 0.0)
+    tot_cash = float(portfolio_state.total_cash or 0.0)
+    tot_cap = tot_inv + tot_cash
+    ur_given = portfolio_state.unrealized_return
+    ur_eff = float(ur_given) if ur_given is not None else 0.0
+    order = sorted(
+        range(st.m),
+        key=lambda i: (st.buckets[i].fill_priority if st.buckets[i].fill_priority is not None else 10**9, i),
+    )
+    inv_alloc = np.zeros(st.m, dtype=np.float64)
+    rem_inv = tot_inv
+    for i in order:
+        take = min(rem_inv, tot_cap * st.target_w[i])
+        inv_alloc[i] = take
+        rem_inv -= take
+    if rem_inv > 1e-9:
+        inv_alloc[order[-1]] += rem_inv
+    rem_cap = np.maximum(0.0, tot_cap * st.target_w - inv_alloc)
+    sum_rem = float(np.sum(rem_cap))
+    st.cash[:] = tot_cash * (rem_cap / sum_rem) if sum_rem > 1e-12 else tot_cash * st.target_w
+    for i in range(st.m):
+        px0 = float(st.nav_list[i][st.as_of_raw_idx])
+        if inv_alloc[i] > 0.0 and px0 > 0.0:
+            st.units[i] = inv_alloc[i] / px0
+            st.avg_cost[i] = px0 / (1.0 + ur_eff)
+            st.cost_assumed[i] = ur_given is None
+
+
+def _apply_replay_buckets(st: _SimState, portfolio_state: PortfolioStateConfig) -> dict[int, object]:
+    """以 buckets 模式載入各桶基準日持倉、現金與警戒狀態。"""
+    bs_by_idx: dict[int, object] = {}
+    for bs in portfolio_state.buckets:
+        i = st.bname_to_idx[bs.name]
+        bs_by_idx[i] = bs
+        px0 = float(st.nav_list[i][st.as_of_raw_idx])
+        st.cash[i] = float(bs.cash)
+        if bs.units is not None:
+            st.units[i] = float(bs.units)
+        elif bs.invested is not None and px0 > 0.0:
+            st.units[i] = float(bs.invested) / px0
+        if st.units[i] > 0.0:
+            if bs.avg_cost is not None:
+                st.avg_cost[i] = float(bs.avg_cost)
+                st.cost_assumed[i] = False
+            elif bs.unrealized_return is not None:
+                st.avg_cost[i] = px0 / (1.0 + float(bs.unrealized_return))
+                st.cost_assumed[i] = False
+            else:
+                st.avg_cost[i] = px0
+                st.cost_assumed[i] = True
+        st.has_exited_once[i] = bool(bs.exited_once)
+        st.armed_rebound[i] = bool(bs.armed)
+        if bs.trough_close is not None:
+            st.trough_close[i] = float(bs.trough_close)
+        elif bs.armed:
+            st.trough_close[i] = float(st.close[st.as_of_raw_idx])
+    return bs_by_idx
+
+
+def _init_replay_signal_anchors(
+    st: _SimState,
+    portfolio_state: PortfolioStateConfig,
+    bs_by_idx: dict[int, object],
+) -> None:
+    """重播基準日為持倉桶接軌訊號錨點、波峰與移動停利啟動狀態。"""
+    from .viewer_replay import align_as_of_date
+
+    need_hist = any(
+        st.units[i] > 0.0
+        and (
+            bs_by_idx[i].signal_anchor
+            if (i in bs_by_idx and bs_by_idx[i].signal_anchor is not None)
+            else portfolio_state.signal_anchor
+        )
+        == "inherit_strategy"
+        for i in range(st.m)
+    )
+    hist_end_states = None
+    if need_hist and st.as_of_raw_idx > 0:
+        sliced_mkt = _slice_market(st.market, st.as_of_raw_idx + 1)
+        hist_end_states = run_multi_bucket(st.spec, sliced_mkt, start_idx=0, portfolio_state=None).end_states
+
+    for i in range(st.m):
+        if st.units[i] <= 0.0:
+            continue
+        px0 = float(st.nav_list[i][st.as_of_raw_idx])
+        bs_i = bs_by_idx.get(i)
+        eff_anchor = (
+            bs_i.signal_anchor
+            if (bs_i is not None and bs_i.signal_anchor is not None)
+            else portfolio_state.signal_anchor
+        )
+        eff_orphan = (
+            bs_i.orphan_position_policy
+            if (bs_i is not None and bs_i.orphan_position_policy is not None)
+            else portfolio_state.orphan_position_policy
+        )
+        user_pk = float(bs_i.peak_close) if (bs_i is not None and bs_i.peak_close is not None) else None
+        ex = st.buckets[i].exit
+
+        if eff_anchor == "cost_basis":
+            st.signal_entry_price[i] = st.avg_cost[i]
+            st.peak_close[i] = max(user_pk, px0) if user_pk is not None else px0
+            st.signal_anchor_status[i] = "cost_basis"
+        elif eff_anchor == "manual":
+            assert bs_i is not None
+            if bs_i.signal_entry_date is not None:
+                sig_idx, _, _ = align_as_of_date(st.dates[: st.as_of_raw_idx + 1], bs_i.signal_entry_date)
+                st.signal_entry_price[i] = float(st.nav_list[i][sig_idx])
+                hist_pk = float(np.max(st.nav_list[i][sig_idx : st.as_of_raw_idx + 1]))
+                st.peak_close[i] = max(user_pk, hist_pk) if user_pk is not None else hist_pk
+            else:
+                st.signal_entry_price[i] = float(bs_i.signal_entry_price)
+                st.peak_close[i] = max(user_pk, px0) if user_pk is not None else px0
+            st.signal_anchor_status[i] = "manual"
+        else:
+            hist_es = hist_end_states[i] if (hist_end_states is not None and i < len(hist_end_states)) else None
+            if hist_es is not None and hist_es.state == "holding" and hist_es.avg_cost is not None:
+                st.signal_entry_price[i] = float(hist_es.avg_cost)
+                hist_pk = float(hist_es.peak_close) if hist_es.peak_close is not None else px0
+                st.peak_close[i] = max(user_pk, hist_pk, px0) if user_pk is not None else max(hist_pk, px0)
+                st.trailing_active[i] = bool(hist_es.trailing_active)
+                st.signal_anchor_status[i] = "inherited"
+            else:
+                st.signal_entry_price[i] = st.avg_cost[i]
+                st.peak_close[i] = max(user_pk, px0) if user_pk is not None else px0
+                if eff_orphan == "immediate_trailing":
+                    if ex["type"] == "trailing_stop":
+                        st.trailing_active[i] = True
+                    st.signal_anchor_status[i] = "orphan_immediate_trailing"
+                    continue
+                st.signal_anchor_status[i] = "orphan_fallback_cost"
+
+        if (
+            ex["type"] == "trailing_stop"
+            and st.signal_entry_price[i] is not None
+            and st.peak_close[i] >= st.signal_entry_price[i] * (1.0 + float(ex["activate_gain"]))
+        ):
+            st.trailing_active[i] = True
+
+
+def _init_replay_day0(st: _SimState) -> None:
+    """寫入重播基準日（day 0）估值、成本線與空手警戒判定，並將迴圈起點移至隔日。"""
+    d0 = st.as_of_raw_idx
+    mv0 = np.array([st.units[k] * float(st.nav_list[k][d0]) for k in range(st.m)], dtype=np.float64)
+    tot0 = float(np.sum(st.cash) + np.sum(mv0))
+    st.total_equity[d0] = tot0
+    st.total_position[d0] = (float(np.sum(mv0)) / tot0) if tot0 > 0.0 else 0.0
+    st.eff_leverage[d0] = (float(np.sum(mv0 * st.leverages)) / tot0) if tot0 > 0.0 else 0.0
+    for k in range(st.m):
+        if st.units[k] > 0.0 and st.avg_cost[k] is not None and abs(st.leverages[k] - 1.0) <= 1e-12:
+            st.cost_lines[k][d0] = float(st.avg_cost[k])
+        active_tag = "reentry" if (st.has_exited_once[k] and st.buckets[k].reentry is not None) else "entry"
+        ent_k = st.buckets[k].reentry if active_tag == "reentry" else st.buckets[k].entry
+        if st.units[k] == 0.0 and ent_k["type"] == "drawdown_rebound" and not st.armed_rebound[k]:
+            arm_trig = float(st.series_list[k][f"{active_tag}_arm_trig"][d0])
+            if np.isfinite(arm_trig) and float(st.close[d0]) <= arm_trig:
+                st.armed_rebound[k] = True
+                st.trough_close[k] = float(st.close[d0])
+    st.loop_start = st.as_of_raw_idx + 1
+
+
+def _init_sim_state(
+    spec: PortfolioSpec,
+    market,
+    start_idx: int,
+    portfolio_state: PortfolioStateConfig | None,
+) -> _SimState:
+    """建立並初始化單視窗多桶模擬狀態（含預計算序列、重播狀態與現金流排程）。"""
+    from .viewer_engine import _precompute_bucket_series
+    from .viewer_replay import _build_cashflow_schedule, _build_check_mask, align_as_of_date
+
+    n = len(market.close)
+    buckets = spec.buckets
+    m = len(buckets)
+    costs = spec.costs
+    as_of_raw_idx = max(0, min(int(start_idx), n - 1))
+    as_of_requested = str(market.dates[as_of_raw_idx])
+    as_of_aligned = as_of_requested
+    as_of_shifted = False
+    is_replay = portfolio_state is not None
+    if is_replay:
+        assert portfolio_state is not None
+        as_of_raw_idx, as_of_aligned, as_of_shifted = align_as_of_date(market.dates, portfolio_state.as_of_date)
+        as_of_requested = portfolio_state.as_of_date
+
+    daily_cf_amt, daily_cf_notes, is_payday = _build_cashflow_schedule(
+        market.dates, as_of_raw_idx, as_of_aligned, portfolio_state
+    )
+    st = _SimState(
+        spec=spec,
+        market=market,
+        n=n,
+        m=m,
+        open_=market.open,
+        high=market.high,
+        low=market.low,
+        close=market.close,
+        dates=market.dates,
+        growth=cash_growth(market.dates, spec.account.cash_rate),
+        raw_bf=float(costs.buy_fee),
+        raw_sf=float(costs.sell_fee),
+        raw_tax=float(costs.sell_tax),
+        slip=float(costs.slippage),
+        bf=float(costs.buy_fee) + float(costs.slippage),
+        buckets=buckets,
+        reb=spec.rebalance,
+        target_w=np.array([float(b.weight) for b in buckets], dtype=np.float64),
+        leverages=np.array([float(b.leverage) for b in buckets], dtype=np.float64),
+        drags=np.array([float(b.annual_drag) for b in buckets], dtype=np.float64),
+        bname_to_idx={b.name: i for i, b in enumerate(buckets)},
+        series_list=[_precompute_bucket_series(b, market) for b in buckets],
+        nav_list=[build_leveraged_nav(market.close, b.leverage, b.annual_drag) for b in buckets],
+        as_of_raw_idx=as_of_raw_idx,
+        as_of_requested=as_of_requested,
+        as_of_aligned=as_of_aligned,
+        as_of_shifted=as_of_shifted,
+        is_replay=is_replay,
+        daily_cf_amt=daily_cf_amt,
+        daily_cf_notes=daily_cf_notes,
+        check_mask=_build_check_mask(market.dates, is_payday, spec.rebalance.check_schedule),
+        band_check_masks=[
+            _build_check_mask(market.dates, is_payday, b.entry.get("check_schedule", "month_start"))
+            if b.entry["type"] == "band_rebalance"
+            else None
+            for b in buckets
+        ],
+    )
+
+    if is_replay:
+        assert portfolio_state is not None
+        bs_by_idx = (
+            _apply_replay_buckets(st, portfolio_state)
+            if portfolio_state.mode != "simple"
+            else {}
+        )
+        if portfolio_state.mode == "simple":
+            _apply_replay_simple(st, portfolio_state)
+        _init_replay_signal_anchors(st, portfolio_state, bs_by_idx)
+        for i in range(m):
+            if st.ladder_filled[i] and st.units[i] > 0.0 and st.cash[i] <= 1.0:
+                st.ladder_filled[i] = [True] * len(st.ladder_filled[i])
+        _init_replay_day0(st)
+    else:
+        st.cash[:] = float(spec.account.cash) * st.target_w
+
+    st.initial_total = float(
+        np.sum(st.cash) + sum(st.units[k] * float(st.nav_list[k][st.as_of_raw_idx]) for k in range(m))
+    )
+    return st
+
+
 def run_multi_bucket(
     spec: PortfolioSpec,
     market,
@@ -181,1183 +538,13 @@ def run_multi_bucket(
     portfolio_state: PortfolioStateConfig | None = None,
 ) -> MultiBucketResult:
     """執行單視窗多桶逐日同步核心（支援槓桿、現金流導流、護欄再平衡與基準日重播）。"""
-    from .viewer_engine import (
-        BucketEndState,
-        TradeRecord,
-        _OVERLAY_PALETTE,
-        _precompute_bucket_series,
-        _touch_bounds,
-        compute_bucket_tomorrow,
-    )
-    from .viewer_replay import (
-        _build_cashflow_schedule,
-        _build_check_mask,
-        align_as_of_date,
-        enrich_tomorrow_bucket,
-    )
+    from .multi_bucket_results import assemble_multi_bucket_result
+    from .multi_bucket_steps import run_simulation_day
 
-    n = len(market.close)
-    open_ = market.open
-    high = market.high
-    low = market.low
-    close = market.close
-    dates = market.dates
-    account = spec.account
-    costs = spec.costs
-    growth = cash_growth(dates, account.cash_rate)
+    st = _init_sim_state(spec, market, start_idx, portfolio_state)
+    for d in range(st.loop_start, st.n):
+        run_simulation_day(st, d)
+    return assemble_multi_bucket_result(st)
 
-    raw_bf = float(costs.buy_fee)
-    raw_sf = float(costs.sell_fee)
-    raw_tax = float(costs.sell_tax)
-    slip = float(costs.slippage)
-    bf = raw_bf + slip
-
-    buckets = spec.buckets
-    m = len(buckets)
-    reb: RebalanceSpec = spec.rebalance
-    target_w = np.array([float(b.weight) for b in buckets], dtype=np.float64)
-    leverages = np.array([float(b.leverage) for b in buckets], dtype=np.float64)
-    drags = np.array([float(b.annual_drag) for b in buckets], dtype=np.float64)
-    bname_to_idx = {b.name: i for i, b in enumerate(buckets)}
-
-    series_list = [_precompute_bucket_series(b, market) for b in buckets]
-    nav_list = [build_leveraged_nav(close, b.leverage, b.annual_drag) for b in buckets]
-
-    cash = np.zeros(m, dtype=np.float64)
-    units = np.zeros(m, dtype=np.float64)
-    avg_cost: list[float | None] = [None] * m
-    signal_entry_price: list[float | None] = [None] * m
-    signal_anchor_status: list[str | None] = [None] * m
-    peak_close: list[float | None] = [None] * m
-    trailing_active = [False] * m
-    armed_rebound = [False] * m
-    trough_close: list[float | None] = [None] * m
-    has_exited_once = [False] * m
-    pending_buy = [False] * m
-    pending_buy_reason = [""] * m
-    pending_sell = [False] * m
-    pending_sell_reason = [""] * m
-    pending_guardrail_sell = np.zeros(m, dtype=np.float64)
-    pending_buy_rungs: list[list[int]] = [[] for _ in range(m)]
-    ladder_filled: list[list[bool]] = [
-        [False] * len(b.entry["rungs"]) if b.entry["type"] == "rvol_ma_ladder" else []
-        for b in buckets
-    ]
-    pending_band_rebal_side: list[str | None] = [None] * m
-    pending_band_rebal_amt = np.zeros(m, dtype=np.float64)
-    cost_assumed = [False] * m
-
-    as_of_raw_idx = max(0, min(int(start_idx), n - 1))
-    as_of_requested = str(dates[as_of_raw_idx])
-    as_of_aligned = as_of_requested
-    as_of_shifted = False
-    is_replay = portfolio_state is not None
-
-    if is_replay:
-        assert portfolio_state is not None
-        as_of_raw_idx, as_of_aligned, as_of_shifted = align_as_of_date(dates, portfolio_state.as_of_date)
-        as_of_requested = portfolio_state.as_of_date
-        bs_by_idx: dict[int, object] = {}
-        if portfolio_state.mode == "simple":
-            tot_inv = float(portfolio_state.total_invested or 0.0)
-            tot_cash = float(portfolio_state.total_cash or 0.0)
-            tot_cap = tot_inv + tot_cash
-            ur_given = portfolio_state.unrealized_return
-            ur_eff = float(ur_given) if ur_given is not None else 0.0
-            order = sorted(
-                range(m),
-                key=lambda i: (buckets[i].fill_priority if buckets[i].fill_priority is not None else 10**9, i),
-            )
-            inv_alloc = np.zeros(m, dtype=np.float64)
-            rem_inv = tot_inv
-            for i in order:
-                cap = tot_cap * target_w[i]
-                take = min(rem_inv, cap)
-                inv_alloc[i] = take
-                rem_inv -= take
-            if rem_inv > 1e-9:
-                inv_alloc[order[-1]] += rem_inv
-            rem_cap = np.maximum(0.0, tot_cap * target_w - inv_alloc)
-            sum_rem = float(np.sum(rem_cap))
-            if sum_rem > 1e-12:
-                cash[:] = tot_cash * (rem_cap / sum_rem)
-            else:
-                cash[:] = tot_cash * target_w
-            for i in range(m):
-                px0 = float(nav_list[i][as_of_raw_idx])
-                if inv_alloc[i] > 0.0 and px0 > 0.0:
-                    units[i] = inv_alloc[i] / px0
-                    avg_cost[i] = px0 / (1.0 + ur_eff)
-                    cost_assumed[i] = ur_given is None
-        else:
-            for bs in portfolio_state.buckets:
-                i = bname_to_idx[bs.name]
-                bs_by_idx[i] = bs
-                px0 = float(nav_list[i][as_of_raw_idx])
-                cash[i] = float(bs.cash)
-                if bs.units is not None:
-                    units[i] = float(bs.units)
-                elif bs.invested is not None and px0 > 0.0:
-                    units[i] = float(bs.invested) / px0
-                if units[i] > 0.0:
-                    if bs.avg_cost is not None:
-                        avg_cost[i] = float(bs.avg_cost)
-                        cost_assumed[i] = False
-                    elif bs.unrealized_return is not None:
-                        avg_cost[i] = px0 / (1.0 + float(bs.unrealized_return))
-                        cost_assumed[i] = False
-                    else:
-                        avg_cost[i] = px0
-                        cost_assumed[i] = True
-                has_exited_once[i] = bool(bs.exited_once)
-                armed_rebound[i] = bool(bs.armed)
-                if bs.trough_close is not None:
-                    trough_close[i] = float(bs.trough_close)
-                elif bs.armed:
-                    trough_close[i] = float(close[as_of_raw_idx])
-
-        # 僅在有持倉桶採用 inherit_strategy 且基準日前有歷史行情時，預跑完整策略至 as_of_raw_idx 接軌訊號狀態
-        need_hist = False
-        for i in range(m):
-            if units[i] > 0.0:
-                bs_i = bs_by_idx.get(i)
-                eff_anchor = (bs_i.signal_anchor if (bs_i is not None and bs_i.signal_anchor is not None) else portfolio_state.signal_anchor)
-                if eff_anchor == "inherit_strategy":
-                    need_hist = True
-                    break
-
-        hist_end_states: list[BucketEndState] | None = None
-        if need_hist and as_of_raw_idx > 0:
-            sliced_mkt = _slice_market(market, as_of_raw_idx + 1)
-            hist_res = run_multi_bucket(
-                spec,
-                sliced_mkt,
-                start_idx=0,
-                portfolio_state=None,
-            )
-            hist_end_states = hist_res.end_states
-
-        for i in range(m):
-            if units[i] <= 0.0:
-                continue
-            px0 = float(nav_list[i][as_of_raw_idx])
-            bs_i = bs_by_idx.get(i)
-            eff_anchor = (bs_i.signal_anchor if (bs_i is not None and bs_i.signal_anchor is not None) else portfolio_state.signal_anchor)
-            eff_orphan = (bs_i.orphan_position_policy if (bs_i is not None and bs_i.orphan_position_policy is not None) else portfolio_state.orphan_position_policy)
-            user_pk = float(bs_i.peak_close) if (bs_i is not None and bs_i.peak_close is not None) else None
-            ex = buckets[i].exit
-
-            if eff_anchor == "cost_basis":
-                signal_entry_price[i] = avg_cost[i]
-                peak_close[i] = max(user_pk, px0) if user_pk is not None else px0
-                signal_anchor_status[i] = "cost_basis"
-                if ex["type"] == "trailing_stop" and signal_entry_price[i] is not None and peak_close[i] >= signal_entry_price[i] * (1.0 + float(ex["activate_gain"])):
-                    trailing_active[i] = True
-            elif eff_anchor == "manual":
-                assert bs_i is not None
-                if bs_i.signal_entry_date is not None:
-                    sig_idx, _, _ = align_as_of_date(dates[: as_of_raw_idx + 1], bs_i.signal_entry_date)
-                    signal_entry_price[i] = float(nav_list[i][sig_idx])
-                    hist_pk = float(np.max(nav_list[i][sig_idx : as_of_raw_idx + 1]))
-                    peak_close[i] = max(user_pk, hist_pk) if user_pk is not None else hist_pk
-                else:
-                    signal_entry_price[i] = float(bs_i.signal_entry_price)
-                    peak_close[i] = max(user_pk, px0) if user_pk is not None else px0
-                signal_anchor_status[i] = "manual"
-                if ex["type"] == "trailing_stop" and signal_entry_price[i] is not None and peak_close[i] >= signal_entry_price[i] * (1.0 + float(ex["activate_gain"])):
-                    trailing_active[i] = True
-            else:
-                # inherit_strategy
-                hist_es = hist_end_states[i] if (hist_end_states is not None and i < len(hist_end_states)) else None
-                if hist_es is not None and hist_es.state == "holding" and hist_es.avg_cost is not None:
-                    signal_entry_price[i] = float(hist_es.avg_cost)
-                    hist_pk = float(hist_es.peak_close) if hist_es.peak_close is not None else px0
-                    peak_close[i] = max(user_pk, hist_pk, px0) if user_pk is not None else max(hist_pk, px0)
-                    trailing_active[i] = bool(hist_es.trailing_active)
-                    if ex["type"] == "trailing_stop" and peak_close[i] >= signal_entry_price[i] * (1.0 + float(ex["activate_gain"])):
-                        trailing_active[i] = True
-                    signal_anchor_status[i] = "inherited"
-                else:
-                    # 策略在 as_of_date 為空手／待機，既有部位為過渡倉
-                    signal_entry_price[i] = avg_cost[i]
-                    peak_close[i] = max(user_pk, px0) if user_pk is not None else px0
-                    if eff_orphan == "immediate_trailing":
-                        if ex["type"] == "trailing_stop":
-                            trailing_active[i] = True
-                        signal_anchor_status[i] = "orphan_immediate_trailing"
-                    else:
-                        if ex["type"] == "trailing_stop" and signal_entry_price[i] is not None and peak_close[i] >= signal_entry_price[i] * (1.0 + float(ex["activate_gain"])):
-                            trailing_active[i] = True
-                        signal_anchor_status[i] = "orphan_fallback_cost"
-    else:
-        cash[:] = float(account.cash) * target_w
-
-    if is_replay:
-        for i in range(m):
-            if ladder_filled[i] and units[i] > 0.0 and cash[i] <= 1.0:
-                ladder_filled[i] = [True] * len(ladder_filled[i])
-
-    daily_cf_amt, daily_cf_notes, is_payday = _build_cashflow_schedule(dates, as_of_raw_idx, as_of_aligned, portfolio_state)
-    check_mask = _build_check_mask(dates, is_payday, reb.check_schedule)
-    band_check_masks = [
-        _build_check_mask(dates, is_payday, b.entry.get("check_schedule", "month_start"))
-        if b.entry["type"] == "band_rebalance"
-        else None
-        for b in buckets
-    ]
-
-    total_equity = np.full(n, np.nan, dtype=np.float64)
-    total_position = np.full(n, np.nan, dtype=np.float64)
-    eff_leverage = np.full(n, np.nan, dtype=np.float64)
-    buy_lines = [np.full(n, np.nan, dtype=np.float64) for _ in range(m)]
-    sell_lines = [np.full(n, np.nan, dtype=np.float64) for _ in range(m)]
-    cost_lines = [np.full(n, np.nan, dtype=np.float64) for _ in range(m)]
-
-    trades: list[TradeRecord] = []
-    cashflow_records: list[dict] = []
-    stage2_sweeps = 0
-    stage3_sells = 0
-    total_injected = 0.0
-    loss_sells = 0
-
-    def _bucket_buy(idx: int, d: int, fill_1x: float, trig_1x: float | None, amount: float, reason: str) -> bool:
-        if amount <= 1e-6:
-            return False
-        px_raw = leveraged_price_at(nav_list[idx], close, d, fill_1x, leverages[idx], drags[idx])
-        exec_p = px_raw * (1.0 + slip)
-        if exec_p <= 0.0:
-            return False
-        denom = px_raw * (1.0 + bf)
-        qty = amount / denom
-        if qty <= 1e-12:
-            return False
-        gross = qty * px_raw
-        fee = gross * raw_bf
-        total_cost = amount
-        was_flat = units[idx] <= 1e-12
-        old_cost_tot = units[idx] * (avg_cost[idx] or 0.0)
-        units[idx] += qty
-        avg_cost[idx] = (old_cost_tot + total_cost) / units[idx]
-        if was_flat:
-            signal_entry_price[idx] = avg_cost[idx]
-            signal_anchor_status[idx] = None
-        elif signal_entry_price[idx] is None:
-            signal_entry_price[idx] = avg_cost[idx]
-        if peak_close[idx] is None or units[idx] <= qty + 1e-9:
-            peak_close[idx] = float(nav_list[idx][d])
-        else:
-            peak_close[idx] = max(float(peak_close[idx]), float(nav_list[idx][d]))
-        cash[idx] = max(0.0, cash[idx] - amount)
-        trades.append(
-            TradeRecord(
-                date=str(dates[d]),
-                day_index=d,
-                side="buy",
-                bucket=buckets[idx].name,
-                reason=reason,
-                price=round(fill_1x * (1.0 + slip), 4),
-                trigger=round(trig_1x, 4) if trig_1x is not None else None,
-                qty=round(qty, 4),
-                fee=round(fee, 2),
-                tax=0.0,
-                trade_return=None,
-                position_after=0.0,
-            )
-        )
-        return True
-
-    def _stage2_sweep(sold_idx: int, d: int, ref_1x: float) -> None:
-        nonlocal stage2_sweeps
-        if reb.mode != "funnel_guardrail":
-            return
-        mv_now = np.array(
-            [
-                units[k] * leveraged_price_at(nav_list[k], close, d, ref_1x, leverages[k], drags[k])
-                for k in range(m)
-            ],
-            dtype=np.float64,
-        )
-        tot_now = float(np.sum(cash) + np.sum(mv_now))
-        excess = float(cash[sold_idx]) - float(target_w[sold_idx]) * tot_now
-        if excess > 1.0:
-            cash[sold_idx] -= excess
-            alloc = route_cash_underweight(excess, cash, mv_now, target_w, exclude_idx=sold_idx)
-            cash[:] += alloc
-            stage2_sweeps += 1
-
-    loop_start = as_of_raw_idx
-    if is_replay:
-        d0 = as_of_raw_idx
-        mv0 = np.array([units[k] * float(nav_list[k][d0]) for k in range(m)], dtype=np.float64)
-        tot0 = float(np.sum(cash) + np.sum(mv0))
-        total_equity[d0] = tot0
-        total_position[d0] = (float(np.sum(mv0)) / tot0) if tot0 > 0.0 else 0.0
-        eff_leverage[d0] = (float(np.sum(mv0 * leverages)) / tot0) if tot0 > 0.0 else 0.0
-        for k in range(m):
-            if units[k] > 0.0 and avg_cost[k] is not None and abs(leverages[k] - 1.0) <= 1e-12:
-                cost_lines[k][d0] = float(avg_cost[k])
-            ent_k = buckets[k].reentry if (has_exited_once[k] and buckets[k].reentry is not None) else buckets[k].entry
-            if units[k] == 0.0 and ent_k["type"] == "drawdown_rebound" and not armed_rebound[k]:
-                arm_trig = float(series_list[k][f"{'reentry' if (has_exited_once[k] and buckets[k].reentry is not None) else 'entry'}_arm_trig"][d0])
-                if np.isfinite(arm_trig) and float(close[d0]) <= arm_trig:
-                    armed_rebound[k] = True
-                    trough_close[k] = float(close[d0])
-        loop_start = as_of_raw_idx + 1
-
-    initial_total = float(
-        np.sum(cash) + sum(units[k] * float(nav_list[k][as_of_raw_idx]) for k in range(m))
-    )
-
-    for d in range(loop_start, n):
-        if d > as_of_raw_idx:
-            cash *= float(growth[d])
-
-        o = float(open_[d])
-        h = float(high[d])
-        lo_p = float(low[d])
-        c = float(close[d])
-
-        did_trade = [False] * m
-
-        # 1. 處理昨日收盤確認之次日開盤賣出（各桶出場訊號）
-        for k in range(m):
-            if pending_sell[k] and units[k] > 0.0:
-                px_open = leveraged_price_at(nav_list[k], close, d, o, leverages[k], drags[k])
-                exec_p = px_open * (1.0 - slip)
-                gross = units[k] * exec_p
-                fee = gross * raw_sf
-                tax = gross * raw_tax
-                proceeds = gross - fee - tax
-                ac = avg_cost[k]
-                trade_ret = (proceeds / (units[k] * ac) - 1.0) if (ac and ac > 0.0) else None
-                ex_mp = float(buckets[k].exit["min_profit"]) if "min_profit" in buckets[k].exit else None
-                reason_now = pending_sell_reason[k]
-                pending_sell[k] = False
-                pending_sell_reason[k] = ""
-                if ex_mp is not None and trade_ret is not None and trade_ret < ex_mp - 1e-12:
-                    pass
-                else:
-                    if trade_ret is not None and trade_ret < -1e-9:
-                        loss_sells += 1
-                    sold_q = units[k]
-                    cash[k] += proceeds
-                    units[k] = 0.0
-                    avg_cost[k] = None
-                    signal_entry_price[k] = None
-                    signal_anchor_status[k] = None
-                    peak_close[k] = None
-                    trailing_active[k] = False
-                    armed_rebound[k] = False
-                    trough_close[k] = None
-                    has_exited_once[k] = True
-                    if ladder_filled[k]:
-                        ladder_filled[k] = [False] * len(ladder_filled[k])
-                    did_trade[k] = True
-                    trades.append(
-                        TradeRecord(
-                            date=str(dates[d]),
-                            day_index=d,
-                            side="sell",
-                            bucket=buckets[k].name,
-                            reason=reason_now,
-                            price=round(o * (1.0 - slip), 4),
-                            trigger=round(o, 4),
-                            qty=round(-sold_q, 4),
-                            fee=round(fee, 2),
-                            tax=round(tax, 2),
-                            trade_return=round(trade_ret, 6) if trade_ret is not None else None,
-                            position_after=0.0,
-                        )
-                    )
-                    _stage2_sweep(k, d, o)
-
-        # 1b. 槓桿寬護欄降檔
-        for k in range(m):
-            if pending_guardrail_sell[k] > 1.0 and units[k] > 0.0:
-                sell_amt = float(pending_guardrail_sell[k])
-                pending_guardrail_sell[k] = 0.0
-                px_open = leveraged_price_at(nav_list[k], close, d, o, leverages[k], drags[k])
-                net_px = px_open * (1.0 - slip) * (1.0 - raw_sf - raw_tax)
-                ac = avg_cost[k] or 0.0
-                if net_px >= ac - 1e-12 and px_open > 0.0:
-                    sh_sell = min(units[k], sell_amt / px_open)
-                    if sh_sell > 1e-9:
-                        exec_p = px_open * (1.0 - slip)
-                        gross = sh_sell * exec_p
-                        fee = gross * raw_sf
-                        tax = gross * raw_tax
-                        proceeds = gross - fee - tax
-                        trade_ret = (proceeds / (sh_sell * ac) - 1.0) if ac > 0.0 else None
-                        units[k] -= sh_sell
-                        if units[k] <= 1e-12:
-                            units[k] = 0.0
-                            avg_cost[k] = None
-                            peak_close[k] = None
-                        stage3_sells += 1
-                        trades.append(
-                            TradeRecord(
-                                date=str(dates[d]),
-                                day_index=d,
-                                side="sell",
-                                bucket=buckets[k].name,
-                                reason="槓桿寬護欄降檔",
-                                price=round(o * (1.0 - slip), 4),
-                                trigger=round(o, 4),
-                                qty=round(-sh_sell, 4),
-                                fee=round(fee, 2),
-                                tax=round(tax, 2),
-                                trade_return=round(trade_ret, 6) if trade_ret is not None else None,
-                                position_after=0.0,
-                            )
-                        )
-                        tgt_name = buckets[k].guardrail_target
-                        if tgt_name is not None and tgt_name in bname_to_idx:
-                            ti = bname_to_idx[tgt_name]
-                            cash[ti] += proceeds
-                            _bucket_buy(ti, d, o, o, proceeds, f"承接 {buckets[k].name} 降檔資金")
-                        else:
-                            mv_op = np.array(
-                                [
-                                    units[j] * leveraged_price_at(nav_list[j], close, d, o, leverages[j], drags[j])
-                                    for j in range(m)
-                                ],
-                                dtype=np.float64,
-                            )
-                            alloc = route_cash_underweight(proceeds, cash, mv_op, target_w, exclude_idx=k)
-                            cash[:] += alloc
-
-        # 1c. 單桶區間再平衡（次日開盤加碼或零虧損減碼）
-        for k in range(m):
-            r_side = pending_band_rebal_side[k]
-            if r_side is not None:
-                r_amt = float(pending_band_rebal_amt[k])
-                pending_band_rebal_side[k] = None
-                pending_band_rebal_amt[k] = 0.0
-                r_mp = float(buckets[k].entry.get("min_profit", 0.0))
-                if r_side == "buy" and cash[k] > 1.0 and r_amt > 1.0:
-                    spend = min(float(cash[k]), r_amt)
-                    if _bucket_buy(k, d, o, o, spend, "區間再平衡加碼"):
-                        did_trade[k] = True
-                elif r_side == "sell" and units[k] > 0.0 and r_amt > 1.0:
-                    px_open = leveraged_price_at(nav_list[k], close, d, o, leverages[k], drags[k])
-                    net_px = px_open * (1.0 - slip) * (1.0 - raw_sf - raw_tax)
-                    ac = avg_cost[k] or 0.0
-                    if (avg_cost[k] is None or net_px >= ac * (1.0 + r_mp) - 1e-12) and px_open > 0.0:
-                        sh_sell = min(units[k], r_amt / px_open)
-                        if sh_sell > 1e-9:
-                            exec_p = px_open * (1.0 - slip)
-                            gross = sh_sell * exec_p
-                            fee = gross * raw_sf
-                            tax = gross * raw_tax
-                            proceeds = gross - fee - tax
-                            trade_ret = (proceeds / (sh_sell * ac) - 1.0) if ac > 0.0 else None
-                            if trade_ret is None or trade_ret >= r_mp - 1e-12:
-                                if trade_ret is not None and trade_ret < -1e-9:
-                                    loss_sells += 1
-                                cash[k] += proceeds
-                                units[k] -= sh_sell
-                                if units[k] <= 1e-12:
-                                    units[k] = 0.0
-                                    avg_cost[k] = None
-                                    peak_close[k] = None
-                                did_trade[k] = True
-                                trades.append(
-                                    TradeRecord(
-                                        date=str(dates[d]),
-                                        day_index=d,
-                                        side="sell",
-                                        bucket=buckets[k].name,
-                                        reason="區間再平衡減碼",
-                                        price=round(o * (1.0 - slip), 4),
-                                        trigger=round(o, 4),
-                                        qty=round(-sh_sell, 4),
-                                        fee=round(fee, 2),
-                                        tax=round(tax, 2),
-                                        trade_return=round(trade_ret, 6) if trade_ret is not None else None,
-                                        position_after=0.0,
-                                    )
-                                )
-
-        # 2. 處理昨日收盤確認之次日開盤買進
-        for k in range(m):
-            if pending_buy_rungs[k] and cash[k] > 1.0:
-                active_ent = buckets[k].reentry if (has_exited_once[k] and buckets[k].reentry is not None) else buckets[k].entry
-                rungs = active_ent["rungs"]
-                if len(ladder_filled[k]) != len(rungs):
-                    ladder_filled[k] = [False] * len(rungs)
-                rem_frac = sum(float(rg["fraction"]) for ri, rg in enumerate(rungs) if not ladder_filled[k][ri])
-                hit_rungs = [ri for ri in pending_buy_rungs[k] if not ladder_filled[k][ri]]
-                pending_buy_rungs[k] = []
-                if hit_rungs and rem_frac > 0.0:
-                    hit_frac = sum(float(rungs[ri]["fraction"]) for ri in hit_rungs)
-                    spend = float(cash[k]) * min(1.0, hit_frac / rem_frac)
-                    if _bucket_buy(k, d, o, o, spend, f"rvol_ma_ladder 第 {','.join(str(ri + 1) for ri in hit_rungs)} 段收盤確認買進"):
-                        for ri in hit_rungs:
-                            ladder_filled[k][ri] = True
-                        trailing_active[k] = False
-                        did_trade[k] = True
-            else:
-                pending_buy_rungs[k] = []
-
-            if pending_buy[k] and cash[k] > 1.0:
-                reason_now = pending_buy_reason[k]
-                pending_buy[k] = False
-                pending_buy_reason[k] = ""
-                if _bucket_buy(k, d, o, o, float(cash[k]), reason_now):
-                    trailing_active[k] = False
-                    armed_rebound[k] = False
-                    trough_close[k] = None
-                    did_trade[k] = True
-            else:
-                pending_buy[k] = False
-                pending_buy_reason[k] = ""
-
-        # 2b. band_rebalance 桶於非重播首日立即依目標權重建倉
-        if not is_replay and d == loop_start:
-            for k in range(m):
-                if buckets[k].entry["type"] == "band_rebalance" and units[k] == 0.0 and cash[k] > 1.0 and not did_trade[k]:
-                    w_tgt = float(buckets[k].entry["target_equity_weight"])
-                    if _bucket_buy(k, d, o, o, float(cash[k]) * w_tgt, "區間再平衡初始建倉"):
-                        did_trade[k] = True
-
-        # 3. 當日新資金注入
-        if d in daily_cf_amt and daily_cf_amt[d] > 0.0:
-            cf_amt = float(daily_cf_amt[d])
-            total_injected += cf_amt
-            mv_op = np.array(
-                [
-                    units[j] * leveraged_price_at(nav_list[j], close, d, o, leverages[j], drags[j])
-                    for j in range(m)
-                ],
-                dtype=np.float64,
-            )
-            if reb.mode == "none":
-                alloc = cf_amt * target_w
-            else:
-                alloc = route_cash_underweight(cf_amt, cash, mv_op, target_w)
-
-            hold_indices = [j for j in range(m) if buckets[j].exit["type"] == "hold" and buckets[j].entry["type"] != "band_rebalance"]
-            core_active = any(units[j] > 0.0 for j in hold_indices)
-            alloc_record = {buckets[j].name: round(float(alloc[j]), 2) for j in range(m) if alloc[j] > 0.01}
-            for j in range(m):
-                if alloc[j] <= 0.0:
-                    continue
-                cash[j] += float(alloc[j])
-                if reb.core_cash_mode == "buy_now" and core_active and j in hold_indices and alloc[j] > 1.0:
-                    _bucket_buy(j, d, o, o, float(alloc[j]), "新資金即時投入核心")
-            cashflow_records.append({
-                "date": str(dates[d]),
-                "amount": round(cf_amt, 2),
-                "note": "；".join(daily_cf_notes.get(d, [])),
-                "allocations": alloc_record,
-            })
-
-        # 4. 盤中觸價進出場與收盤狀態更新
-        for k in range(m):
-            b = buckets[k]
-            ser = series_list[k]
-            ex = b.exit
-            ex_type = ex["type"]
-            ex_min_profit = float(ex["min_profit"]) if "min_profit" in ex else None
-            active_tag = "reentry" if (has_exited_once[k] and b.reentry is not None) else "entry"
-            ent = b.reentry if active_tag == "reentry" else b.entry
-            ent_type = ent["type"]
-            ent_fill = ent.get("fill", "touch")
-            raw_ent_band = ent.get("band", (0.10, 0.90))
-            ent_band = tuple(raw_ent_band) if isinstance(raw_ent_band, (list, tuple)) else (0.10, 0.90)
-            lower_ent, upper_ent = _touch_bounds(o, h, lo_p, c, ent_band)
-
-            if cash[k] > 1.0 and not did_trade[k]:
-                if ent_type in ("ma_below", "drawdown_below"):
-                    trig = float(ser[f"{active_tag}_trig"][d])
-                    if np.isfinite(trig):
-                        buy_lines[k][d] = trig
-                        if ent_fill == "touch":
-                            if lower_ent <= trig:
-                                fill_p = o if o <= trig else trig
-                                if _bucket_buy(k, d, fill_p, trig, float(cash[k]), f"{ent_type} 觸價買進"):
-                                    trailing_active[k] = False
-                                    did_trade[k] = True
-                        else:
-                            if c <= trig:
-                                pending_buy[k] = True
-                                pending_buy_reason[k] = f"{ent_type} 收盤確認買進"
-
-                elif ent_type == "drawdown_rebound":
-                    arm_trig = float(ser[f"{active_tag}_arm_trig"][d])
-                    rb = float(ent["rebound"])
-                    atr_ok = True
-                    if f"{active_tag}_atr_ratio_prev" in ser:
-                        av = float(ser[f"{active_tag}_atr_ratio_prev"][d])
-                        atr_ok = np.isfinite(av) and av >= float(ent.get("atr_min_ratio", 0.0))
-
-                    if not armed_rebound[k]:
-                        if np.isfinite(arm_trig):
-                            buy_lines[k][d] = arm_trig
-                            if c <= arm_trig:
-                                armed_rebound[k] = True
-                                trough_close[k] = c
-                    else:
-                        assert trough_close[k] is not None
-                        reb_trig = float(trough_close[k]) * (1.0 + rb)
-                        buy_lines[k][d] = reb_trig
-                        if ent_fill == "touch":
-                            if atr_ok and upper_ent >= reb_trig:
-                                fill_p = o if o >= reb_trig else reb_trig
-                                if _bucket_buy(k, d, fill_p, reb_trig, float(cash[k]), "右側反彈觸價買進"):
-                                    trailing_active[k] = False
-                                    armed_rebound[k] = False
-                                    trough_close[k] = None
-                                    did_trade[k] = True
-                            if cash[k] > 1.0 and trough_close[k] is not None and c < float(trough_close[k]):
-                                trough_close[k] = c
-                        else:
-                            if atr_ok and c >= reb_trig:
-                                pending_buy[k] = True
-                                pending_buy_reason[k] = "右側反彈收盤確認買進"
-                            elif trough_close[k] is not None and c < float(trough_close[k]):
-                                trough_close[k] = c
-
-                elif ent_type == "rvol_ma_ladder":
-                    rungs = ent["rungs"]
-                    if len(ladder_filled[k]) != len(rungs) or all(ladder_filled[k]):
-                        ladder_filled[k] = [False] * len(rungs)
-                    rung_trigs = ser[f"{active_tag}_rung_trigs"]
-                    for ri in range(len(rungs)):
-                        if not ladder_filled[k][ri]:
-                            tv = float(rung_trigs[ri, d])
-                            if np.isfinite(tv):
-                                buy_lines[k][d] = tv
-                            break
-                    for ri, rg in enumerate(rungs):
-                        if ladder_filled[k][ri] or cash[k] <= 1.0:
-                            continue
-                        trig = float(rung_trigs[ri, d])
-                        if not np.isfinite(trig) or trig <= 0.0:
-                            continue
-                        if ent_fill == "touch":
-                            if lower_ent <= trig:
-                                rem_frac = sum(float(r["fraction"]) for j, r in enumerate(rungs) if not ladder_filled[k][j])
-                                spend = float(cash[k]) * min(1.0, float(rg["fraction"]) / rem_frac) if rem_frac > 0.0 else float(cash[k])
-                                fill_p = o if o <= trig else trig
-                                if _bucket_buy(k, d, fill_p, trig, spend, f"rvol_ma_ladder 第 {ri + 1} 段觸價買進"):
-                                    ladder_filled[k][ri] = True
-                                    trailing_active[k] = False
-                                    did_trade[k] = True
-                        else:
-                            if c <= trig and ri not in pending_buy_rungs[k]:
-                                pending_buy_rungs[k].append(ri)
-
-
-            if (
-                b.reentry_switch == "strict_profit"
-                and ent_type == "rvol_ma_ladder"
-                and units[k] <= 1e-12
-                and cash[k] <= 1.0
-                and not did_trade[k]
-            ):
-                sw_tgt = b.exit.get("graduate_target") or b.guardrail_target
-                if sw_tgt is not None and sw_tgt in bname_to_idx:
-                    ti = bname_to_idx[sw_tgt]
-                    rungs_sw = ent["rungs"]
-                    rung_trigs_sw = ser[f"{active_tag}_rung_trigs"]
-                    ent_fill_sw = ent.get("fill", "touch")
-                    ent_band_sw = tuple(ent.get("band", (0.10, 0.90)))
-                    lower_sw, _ = _touch_bounds(o, h, lo_p, c, ent_band_sw)
-                    trig0 = float(rung_trigs_sw[0, d])
-                    if (
-                        units[ti] > 1e-12
-                        and avg_cost[ti] is not None
-                        and np.isfinite(trig0)
-                        and trig0 > 0.0
-                        and ent_fill_sw == "touch"
-                        and lower_sw <= trig0
-                    ):
-                        fill_1x = o if o <= trig0 else trig0
-                        px_ti = leveraged_price_at(nav_list[ti], close, d, fill_1x, leverages[ti], drags[ti])
-                        net_ti = px_ti * (1.0 - slip) * (1.0 - raw_sf - raw_tax)
-                        if net_ti >= float(avg_cost[ti]) - 1e-12:
-                            tot_v = float(np.sum(cash)) + sum(
-                                float(units[j]) * leveraged_price_at(nav_list[j], close, d, fill_1x, leverages[j], drags[j])
-                                for j in range(m)
-                            )
-                            amt = min(float(units[ti]) * px_ti, tot_v * float(b.weight))
-                            if amt > 1.0 and px_ti > 0.0:
-                                sh_ti = min(float(units[ti]), amt / px_ti)
-                                gross = sh_ti * px_ti * (1.0 - slip)
-                                fee = gross * raw_sf
-                                tax = gross * raw_tax
-                                proceeds = gross - fee - tax
-                                tret = proceeds / (sh_ti * float(avg_cost[ti])) - 1.0
-                                if tret >= -1e-9:
-                                    units[ti] -= sh_ti
-                                    if units[ti] <= 1e-12:
-                                        units[ti] = 0.0
-                                        avg_cost[ti] = None
-                                    trades.append(
-                                        TradeRecord(
-                                            date=str(dates[d]),
-                                            day_index=d,
-                                            side="sell",
-                                            bucket=buckets[ti].name,
-                                            reason=f"嚴格保本切回 {b.name}（D2 觸發）",
-                                            price=round(fill_1x * (1.0 - slip), 4),
-                                            trigger=round(trig0, 4),
-                                            qty=round(-sh_ti, 4),
-                                            fee=round(fee, 2),
-                                            tax=round(tax, 2),
-                                            trade_return=round(tret, 6),
-                                            position_after=0.0,
-                                        )
-                                    )
-                                    cash[k] += proceeds
-                                    if _bucket_buy(k, d, fill_1x, trig0, proceeds, f"自 {buckets[ti].name} 嚴格保本切回買進"):
-                                        ladder_filled[k] = [True] * len(rungs_sw)
-                                        trailing_active[k] = False
-                                        did_trade[k] = True
-
-            if units[k] > 0.0 and not did_trade[k]:
-                ac = avg_cost[k]
-                assert ac is not None
-                px_c = float(nav_list[k][d])
-                if abs(leverages[k] - 1.0) <= 1e-12:
-                    cost_lines[k][d] = ac
-                if peak_close[k] is None:
-                    peak_close[k] = px_c
-
-                if ex_type == "gain_graduate":
-                    ex_fill = ex.get("fill", "touch")
-                    ex_band = tuple(ex.get("band", (0.10, 0.90)))
-                    tg = float(ex["target_gain"])
-                    tgt_name = str(ex["graduate_target"])
-                    sig_ac = float(signal_entry_price[k]) if signal_entry_price[k] is not None else float(ac)
-                    eff_keep = (1.0 - slip) * (1.0 - raw_sf - raw_tax)
-                    trig_px = (sig_ac * (1.0 + tg) / eff_keep) if eff_keep > 0.0 else float("inf")
-                    px_o = leveraged_price_at(nav_list[k], close, d, o, leverages[k], drags[k])
-                    px_h = leveraged_price_at(nav_list[k], close, d, h, leverages[k], drags[k])
-                    px_l = leveraged_price_at(nav_list[k], close, d, lo_p, leverages[k], drags[k])
-                    _, upper_px = _touch_bounds(px_o, px_h, px_l, px_c, ex_band)
-                    if ex_fill == "touch" and upper_px >= trig_px:
-                        sell_px = px_o if px_o >= trig_px else trig_px
-                        reinv_1x = o if px_o >= trig_px else c
-                        exec_p = sell_px * (1.0 - slip)
-                        gross = units[k] * exec_p
-                        fee = gross * raw_sf
-                        tax = gross * raw_tax
-                        proceeds = gross - fee - tax
-                        trade_ret = proceeds / (units[k] * ac) - 1.0
-                        if trade_ret >= (ex_min_profit if ex_min_profit is not None else 0.0) - 1e-12:
-                            if trade_ret < -1e-9:
-                                loss_sells += 1
-                            sold_q = units[k]
-                            units[k] = 0.0
-                            avg_cost[k] = None
-                            signal_entry_price[k] = None
-                            signal_anchor_status[k] = None
-                            peak_close[k] = None
-                            trailing_active[k] = False
-                            has_exited_once[k] = True
-                            if ladder_filled[k]:
-                                ladder_filled[k] = [False] * len(ladder_filled[k])
-                            trades.append(
-                                TradeRecord(
-                                    date=str(dates[d]),
-                                    day_index=d,
-                                    side="sell",
-                                    bucket=b.name,
-                                    reason=f"獲利達 +{tg * 100:.0f}% 畢業轉入 {tgt_name}",
-                                    price=round(reinv_1x * (1.0 - slip), 4),
-                                    trigger=round(trig_px, 4),
-                                    qty=round(-sold_q, 4),
-                                    fee=round(fee, 2),
-                                    tax=round(tax, 2),
-                                    trade_return=round(trade_ret, 6),
-                                    position_after=0.0,
-                                )
-                            )
-                            if tgt_name in bname_to_idx:
-                                ti = bname_to_idx[tgt_name]
-                                cash[ti] += proceeds
-                                _bucket_buy(ti, d, reinv_1x, reinv_1x, proceeds, f"承接 {b.name} 畢業資金")
-                            else:
-                                cash[k] += proceeds
-                elif ex_type == "trailing_stop":
-                    ex_fill = ex.get("fill", "touch")
-                    ex_band = tuple(ex.get("band", (0.10, 0.90)))
-                    lower_ex, _ = _touch_bounds(o, h, lo_p, c, ex_band)
-                    ag = float(ex["activate_gain"])
-                    pb = float(ex["pullback"])
-
-                    sig_ac = float(signal_entry_price[k]) if signal_entry_price[k] is not None else float(ac)
-                    if float(peak_close[k]) >= sig_ac * (1.0 + ag):
-                        trailing_active[k] = True
-
-                    if trailing_active[k]:
-                        stop_p = float(peak_close[k]) * (1.0 - pb)
-                        eff_keep = (1.0 - slip) * (1.0 - raw_sf - raw_tax)
-                        min_raw_p = (
-                            (ac * (1.0 + ex_min_profit) / eff_keep) * (1.0 + 1e-9)
-                            if (ex_min_profit is not None and eff_keep > 0.0)
-                            else None
-                        )
-                        if abs(leverages[k] - 1.0) <= 1e-12:
-                            sell_lines[k][d] = max(stop_p, min_raw_p) if min_raw_p is not None else stop_p
-                        if ex_fill == "touch":
-                            can_sell = True
-                            if min_raw_p is not None and (stop_p < min_raw_p or o < min_raw_p):
-                                can_sell = False
-                            if can_sell and lower_ex <= stop_p:
-                                fill_1x = o if o <= stop_p else stop_p
-                                px_sell = leveraged_price_at(nav_list[k], close, d, fill_1x, leverages[k], drags[k])
-                                exec_p = px_sell * (1.0 - slip)
-                                gross = units[k] * exec_p
-                                fee = gross * raw_sf
-                                tax = gross * raw_tax
-                                proceeds = gross - fee - tax
-                                trade_ret = proceeds / (units[k] * ac) - 1.0
-                                if trade_ret < -1e-9:
-                                    loss_sells += 1
-                                sold_q = units[k]
-                                cash[k] += proceeds
-                                units[k] = 0.0
-                                avg_cost[k] = None
-                                signal_entry_price[k] = None
-                                signal_anchor_status[k] = None
-                                peak_close[k] = None
-                                trailing_active[k] = False
-                                has_exited_once[k] = True
-                                if ladder_filled[k]:
-                                    ladder_filled[k] = [False] * len(ladder_filled[k])
-                                trades.append(
-                                    TradeRecord(
-                                        date=str(dates[d]),
-                                        day_index=d,
-                                        side="sell",
-                                        bucket=b.name,
-                                        reason="移動停利觸價賣出",
-                                        price=round(fill_1x * (1.0 - slip), 4),
-                                        trigger=round(stop_p, 4),
-                                        qty=round(-sold_q, 4),
-                                        fee=round(fee, 2),
-                                        tax=round(tax, 2),
-                                        trade_return=round(trade_ret, 6),
-                                        position_after=0.0,
-                                    )
-                                )
-                                _stage2_sweep(k, d, fill_1x)
-                        else:
-                            if c <= stop_p:
-                                pending_sell[k] = True
-                                pending_sell_reason[k] = "移動停利收盤確認賣出"
-
-                    if units[k] > 0.0 and px_c > float(peak_close[k]):
-                        peak_close[k] = px_c
-                        if float(peak_close[k]) >= sig_ac * (1.0 + ag):
-                            trailing_active[k] = True
-
-                elif ex_type == "ma_above":
-                    ex_fill = ex.get("fill", "touch")
-                    ex_band = tuple(ex.get("band", (0.10, 0.90)))
-                    _, upper_ex = _touch_bounds(o, h, lo_p, c, ex_band)
-                    trig = float(ser["exit_trig"][d])
-                    if np.isfinite(trig):
-                        if ex_min_profit is not None and abs(leverages[k] - 1.0) <= 1e-12:
-                            trig = max(trig, ac * (1.0 + ex_min_profit))
-                        sell_lines[k][d] = trig
-                        if ex_fill == "touch":
-                            if upper_ex >= trig:
-                                fill_1x = o if o >= trig else trig
-                                px_sell = leveraged_price_at(nav_list[k], close, d, fill_1x, leverages[k], drags[k])
-                                exec_p = px_sell * (1.0 - slip)
-                                gross = units[k] * exec_p
-                                fee = gross * raw_sf
-                                tax = gross * raw_tax
-                                proceeds = gross - fee - tax
-                                trade_ret = proceeds / (units[k] * ac) - 1.0
-                                if ex_min_profit is None or trade_ret >= ex_min_profit - 1e-12:
-                                    if trade_ret < -1e-9:
-                                        loss_sells += 1
-                                    sold_q = units[k]
-                                    cash[k] += proceeds
-                                    units[k] = 0.0
-                                    avg_cost[k] = None
-                                    peak_close[k] = None
-                                    has_exited_once[k] = True
-                                    if ladder_filled[k]:
-                                        ladder_filled[k] = [False] * len(ladder_filled[k])
-                                    trades.append(
-                                        TradeRecord(
-                                            date=str(dates[d]),
-                                            day_index=d,
-                                            side="sell",
-                                            bucket=b.name,
-                                            reason="均線乖離觸價賣出",
-                                            price=round(fill_1x * (1.0 - slip), 4),
-                                            trigger=round(trig, 4),
-                                            qty=round(-sold_q, 4),
-                                            fee=round(fee, 2),
-                                            tax=round(tax, 2),
-                                            trade_return=round(trade_ret, 6),
-                                            position_after=0.0,
-                                        )
-                                    )
-                                    _stage2_sweep(k, d, fill_1x)
-                        else:
-                            if c >= trig:
-                                pending_sell[k] = True
-                                pending_sell_reason[k] = "均線乖離收盤確認賣出"
-
-                elif ex_type == "right_shoulder_breakdown":
-                    ma_c = float(ser["exit_ma_close"][d])
-                    if np.isfinite(ma_c):
-                        sell_lines[k][d] = ma_c
-                        ok = c < ma_c
-                        if ok and ex.get("require_black_candle", False):
-                            ok = c < o
-                        if ok and "exit_shoulder_mask" in ser:
-                            ok = bool(ser["exit_shoulder_mask"][d])
-                        if ok and "exit_peak_close" in ser and "min_drawdown_from_peak" in ex:
-                            pk = float(ser["exit_peak_close"][d])
-                            ok = np.isfinite(pk) and (c / pk - 1.0) <= float(ex["min_drawdown_from_peak"])
-                        if ok and "exit_dd_close" in ser and "max_drawdown_from_peak" in ex:
-                            dd_c = float(ser["exit_dd_close"][d])
-                            ok = not (np.isfinite(dd_c) and dd_c <= float(ex["max_drawdown_from_peak"]))
-                        if ok and "exit_vol_ratio" in ser:
-                            vr = float(ser["exit_vol_ratio"][d])
-                            ok = np.isfinite(vr) and vr >= float(ex.get("vol_ratio_min", 1.0))
-                        if ok and "exit_drop_sigma" in ser:
-                            dz = float(ser["exit_drop_sigma"][d])
-                            ok = np.isfinite(dz) and dz >= float(ex.get("drop_sigma_min", 1.0))
-                        if ok:
-                            pending_sell[k] = True
-                            pending_sell_reason[k] = "右肩破線確認賣出"
-
-                if units[k] > 0.0 and peak_close[k] is not None and px_c > float(peak_close[k]):
-                    peak_close[k] = px_c
-
-        # 5. 收盤估值與低頻再平衡檢核
-        mv_cl = np.array([units[k] * float(nav_list[k][d]) for k in range(m)], dtype=np.float64)
-        tot_nav = float(np.sum(cash) + np.sum(mv_cl))
-        total_equity[d] = tot_nav
-        total_position[d] = (float(np.sum(mv_cl)) / tot_nav) if tot_nav > 0.0 else 0.0
-        eff_leverage[d] = (float(np.sum(mv_cl * leverages)) / tot_nav) if tot_nav > 0.0 else 0.0
-
-        if reb.mode == "funnel_guardrail" and check_mask[d] and tot_nav > 0.0:
-            for k in range(m):
-                if leverages[k] > 1.0 and units[k] > 0.0 and avg_cost[k] is not None:
-                    w_act = float(mv_cl[k]) / tot_nav
-                    net_cl = float(nav_list[k][d]) * (1.0 - slip) * (1.0 - raw_sf - raw_tax)
-                    if w_act > float(target_w[k]) + float(reb.guardrail_band) and net_cl >= float(avg_cost[k]) - 1e-12:
-                        pending_guardrail_sell[k] = float(mv_cl[k]) - float(target_w[k]) * tot_nav
-
-        for k in range(m):
-            b_mask = band_check_masks[k]
-            if b_mask is not None and d > as_of_raw_idx and b_mask[d]:
-                b_tot = float(cash[k] + mv_cl[k])
-                if b_tot > 0.0:
-                    w_tgt = float(buckets[k].entry["target_equity_weight"])
-                    b_val = float(buckets[k].entry["band"])
-                    r_mp = float(buckets[k].entry.get("min_profit", 0.0))
-                    w_eq = float(mv_cl[k]) / b_tot
-                    if w_eq < w_tgt - b_val:
-                        delta = min(float(cash[k]), w_tgt * b_tot - float(mv_cl[k]))
-                        if delta > 1.0:
-                            pending_band_rebal_side[k] = "buy"
-                            pending_band_rebal_amt[k] = delta
-                    elif w_eq > w_tgt + b_val and units[k] > 0.0:
-                        delta = float(mv_cl[k]) - w_tgt * b_tot
-                        net_cl = float(nav_list[k][d]) * (1.0 - slip) * (1.0 - raw_sf - raw_tax)
-                        if delta > 1.0 and (avg_cost[k] is None or net_cl >= float(avg_cost[k]) * (1.0 + r_mp) - 1e-12):
-                            pending_band_rebal_side[k] = "sell"
-                            pending_band_rebal_amt[k] = delta
-
-    all_overlays: list[dict] = []
-    all_subs: list[dict] = []
-    for k in range(m):
-        c_buy = _OVERLAY_PALETTE[k % len(_OVERLAY_PALETTE)]
-        if np.any(np.isfinite(buy_lines[k][as_of_raw_idx:])):
-            all_overlays.append({
-                "id": f"b{k}_buy",
-                "name": f"{buckets[k].name} 買進線",
-                "style": "dashed",
-                "color": c_buy,
-                "values": [round(float(v), 2) if np.isfinite(v) else None for v in buy_lines[k][as_of_raw_idx:]],
-            })
-        if np.any(np.isfinite(sell_lines[k][as_of_raw_idx:])):
-            all_overlays.append({
-                "id": f"b{k}_sell",
-                "name": f"{buckets[k].name} 賣出線",
-                "style": "dashed",
-                "color": "#16a34a",
-                "values": [round(float(v), 2) if np.isfinite(v) else None for v in sell_lines[k][as_of_raw_idx:]],
-            })
-        if np.any(np.isfinite(cost_lines[k][as_of_raw_idx:])):
-            all_overlays.append({
-                "id": f"b{k}_cost",
-                "name": f"{buckets[k].name} 成本線",
-                "style": "dotted",
-                "color": "#6b7280",
-                "values": [round(float(v), 2) if np.isfinite(v) else None for v in cost_lines[k][as_of_raw_idx:]],
-            })
-        ser = series_list[k]
-        ex = buckets[k].exit
-        if "exit_vol_ratio" in ser:
-            all_subs.append({
-                "id": f"b{k}_vol_ratio",
-                "name": f"{buckets[k].name} 量比",
-                "unit": "ratio",
-                "color": "#0891b2",
-                "threshold": float(ex.get("vol_ratio_min", 1.0)),
-                "values": [round(float(v), 4) if np.isfinite(v) else None for v in ser["exit_vol_ratio"][as_of_raw_idx:]],
-            })
-        if "exit_drop_sigma" in ser:
-            all_subs.append({
-                "id": f"b{k}_drop_sigma",
-                "name": f"{buckets[k].name} 波動跌幅(σ)",
-                "unit": "sigma",
-                "color": "#dc2626",
-                "threshold": float(ex.get("drop_sigma_min", 1.0)),
-                "values": [round(float(v), 4) if np.isfinite(v) else None for v in ser["exit_drop_sigma"][as_of_raw_idx:]],
-            })
-
-    final_nav = float(total_equity[-1])
-    end_states: list[BucketEndState] = []
-    tomorrow_buckets: list[dict] = []
-    bucket_snapshots: list[dict] = []
-
-    for k in range(m):
-        b = buckets[k]
-        st_str = "holding" if units[k] > 0.0 else ("armed" if armed_rebound[k] else "flat")
-        eff_side = (
-            "sell"
-            if pending_sell[k]
-            else ("buy" if (pending_buy[k] or pending_buy_rungs[k]) else pending_band_rebal_side[k])
-        )
-        eff_reason = (
-            pending_sell_reason[k]
-            if pending_sell[k]
-            else (
-                pending_buy_reason[k]
-                if pending_buy[k]
-                else (
-                    f"rvol_ma_ladder 第 {','.join(str(ri + 1) for ri in pending_buy_rungs[k])} 段收盤確認買進"
-                    if pending_buy_rungs[k]
-                    else (
-                        "區間再平衡加碼"
-                        if pending_band_rebal_side[k] == "buy"
-                        else ("區間再平衡減碼" if pending_band_rebal_side[k] == "sell" else None)
-                    )
-                )
-            )
-        )
-        mv_k_end = float(units[k]) * float(nav_list[k][-1])
-        tot_k_end = float(cash[k]) + mv_k_end
-        es = BucketEndState(
-            bucket=b.name,
-            weight=b.weight,
-            state=st_str,
-            avg_cost=avg_cost[k],
-            peak_close=peak_close[k],
-            trailing_active=trailing_active[k],
-            trough_close=trough_close[k],
-            has_exited_once=has_exited_once[k],
-            pending_next_open_side=eff_side,
-            pending_next_open_reason=eff_reason,
-            ladder_filled=tuple(ladder_filled[k]),
-            pending_next_open_amount=round(float(pending_band_rebal_amt[k]), 2) if pending_band_rebal_side[k] is not None else None,
-            bucket_equity_weight=round(mv_k_end / tot_k_end, 6) if tot_k_end > 0.0 else None,
-            signal_entry_price=signal_entry_price[k],
-            signal_anchor_status=signal_anchor_status[k],
-        )
-        end_states.append(es)
-        tb_raw = compute_bucket_tomorrow(b, market, es)
-        last_px_k = float(nav_list[k][-1])
-        if avg_cost[k] is not None and avg_cost[k] > 0.0 and abs(leverages[k] - 1.0) > 1e-12:
-            tb_raw["unrealized_return"] = round(last_px_k / float(avg_cost[k]) - 1.0, 6)
-        tb = enrich_tomorrow_bucket(
-            tb_raw,
-            b,
-            cash=float(cash[k]),
-            units=float(units[k]),
-            last_close_px=last_px_k,
-            total_nav=final_nav,
-            buy_fee=raw_bf,
-            cost_assumed=cost_assumed[k],
-            pending_guardrail_sell=float(pending_guardrail_sell[k]),
-        )
-        tomorrow_buckets.append(tb)
-        mv_k = float(units[k]) * last_px_k
-        bucket_snapshots.append({
-            "bucket": b.name,
-            "symbol": b.symbol,
-            "leverage": b.leverage,
-            "target_weight": b.weight,
-            "actual_weight": round((float(cash[k]) + mv_k) / final_nav, 6) if final_nav > 0.0 else 0.0,
-            "state": st_str,
-            "state_label": tb["state_label"],
-            "cash": round(float(cash[k]), 2),
-            "market_value": round(mv_k, 2),
-            "total_value": round(float(cash[k]) + mv_k, 2),
-            "units": round(float(units[k]), 4),
-            "avg_cost": round(float(avg_cost[k]), 4) if avg_cost[k] is not None else None,
-            "unrealized_return": tb["unrealized_return"],
-            "cost_assumed": bool(cost_assumed[k]),
-            "signal_entry_price": round(float(signal_entry_price[k]), 4) if signal_entry_price[k] is not None else None,
-            "signal_anchor_status": signal_anchor_status[k],
-        })
-
-    trades.sort(key=lambda t: (t.day_index, 0 if t.side == "buy" else 1, t.bucket))
-    for tr in trades:
-        tr.position_after = round(float(total_position[tr.day_index]), 6)
-        tr.day_index -= as_of_raw_idx
-
-    eq_out = total_equity[as_of_raw_idx:]
-    pos_out = total_position[as_of_raw_idx:]
-    lev_out = eff_leverage[as_of_raw_idx:]
-
-    tomorrow = {
-        "as_of_date": str(dates[-1]),
-        "last_close": round(float(close[-1]), 2),
-        "current_position": round(float(pos_out[-1]), 6),
-        "effective_leverage": round(float(lev_out[-1]), 4),
-        "total_nav": round(final_nav, 2),
-        "total_cash": round(float(np.sum(cash)), 2),
-        "total_market_value": round(final_nav - float(np.sum(cash)), 2),
-        "buckets": tomorrow_buckets,
-    }
-
-    rebal_stats = {
-        "stage2_sweeps": stage2_sweeps,
-        "stage3_guardrail_sells": stage3_sells,
-        "loss_sells": loss_sells,
-        "total_injected": round(total_injected, 2),
-    }
-    extra = {
-        "as_of_date_requested": as_of_requested,
-        "as_of_date_aligned": as_of_aligned,
-        "as_of_date_shifted": as_of_shifted,
-        "as_of_raw_idx": as_of_raw_idx,
-        "initial_total": round(initial_total, 2),
-        "total_injected": round(total_injected, 2),
-        "effective_leverage": lev_out,
-        "cashflow_events": cashflow_records,
-        "bucket_snapshots": bucket_snapshots,
-        "rebalance_stats": rebal_stats,
-    }
-    return MultiBucketResult(
-        equity=eq_out,
-        position=pos_out,
-        effective_leverage=lev_out,
-        trades=trades,
-        final_cash=cash.copy(),
-        final_units=units.copy(),
-        final_avg_cost=list(avg_cost),
-        rebalance_stats=rebal_stats,
-        overlay_lines=all_overlays,
-        sub_indicators=all_subs,
-        end_states=end_states,
-        tomorrow_signals=tomorrow,
-        extra=extra,
-    )
 
 from .multi_bucket_numba import run_multi_bucket_windows  # noqa: E402,F401
