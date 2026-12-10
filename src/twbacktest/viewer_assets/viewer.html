@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="zh-Hant" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<style>
+__STYLE__
+</style>
+</head>
+<body>
+<div id="stale-banner" class="stale-banner" role="alert" hidden></div>
+<header class="topbar">
+  <div class="brand">
+    <h1 id="page-title">__TITLE__</h1>
+    <span class="meta" id="meta-info"></span>
+  </div>
+  <div class="controls">
+    <select id="strategy-select" aria-label="選擇策略"></select>
+    <div class="btn-group" id="range-buttons">
+      <button data-range="250">1Y</button>
+      <button data-range="750">3Y</button>
+      <button data-range="1250">5Y</button>
+      <button data-range="2500">10Y</button>
+      <button data-range="all" class="active">ALL</button>
+    </div>
+    <div class="btn-group" id="scale-buttons">
+      <button data-scale="linear" class="active">線性</button>
+      <button data-scale="log">對數</button>
+    </div>
+    <button id="btn-reset">重設縮放</button>
+    <button id="btn-export">匯出 SVG</button>
+    <button id="btn-theme" title="切換淺色／深色模式">🌙 深色</button>
+  </div>
+</header>
+
+<main class="container">
+  <section class="card strategy-banner" id="strategy-banner"></section>
+
+  <section class="card replay-card" id="replay-section" style="display:none;">
+    <div class="section-head">
+      <div>
+        <h2 id="replay-heading">自訂基準日現況與重播快照</h2>
+        <div id="replay-sub" style="font-size:12px;color:var(--muted);margin-top:2px;"></div>
+      </div>
+      <div class="btn-group" id="view-mode-buttons">
+        <button data-vmode="replay" class="active">基準日重播</button>
+        <button data-vmode="full">全期回測</button>
+      </div>
+    </div>
+    <div class="replay-summary-grid" id="replay-summary-grid"></div>
+    <div style="overflow-x:auto;">
+      <table class="snapshot-table">
+        <thead>
+          <tr>
+            <th>桶別</th>
+            <th>狀態</th>
+            <th class="num">目標 / 實際佔比</th>
+            <th class="num">持股市值</th>
+            <th class="num">待命現金</th>
+            <th class="num">合計</th>
+            <th class="num">未實現</th>
+          </tr>
+        </thead>
+        <tbody id="replay-snapshot-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="section-head">
+      <div>
+        <h2 id="tomorrow-heading">明日觸發條件</h2>
+      </div>
+      <div class="intraday-box">
+        <label for="intraday-price">盤中輕量比對：</label>
+        <input id="intraday-price" type="number" step="any" placeholder="盤中點數">
+        <label for="intraday-pct">或漲跌幅 %</label>
+        <input id="intraday-pct" type="number" step="0.01" placeholder="例如 -3.5">
+        <button id="btn-clear-intraday" type="button">清除</button>
+      </div>
+    </div>
+    <div class="tomorrow-grid" id="tomorrow-grid"></div>
+    <div id="tomorrow-far-wrap"></div>
+  </section>
+
+  <section class="perf-compare-wrap" id="kpi-grid"></section>
+
+  <section class="workspace">
+    <div class="card">
+      <div class="chart-toolbar">
+        <div class="legend-bar" id="legend-bar"></div>
+        <span style="font-size:12px;color:var(--muted);">滾輪縮放・拖曳平移</span>
+      </div>
+      <div class="svg-wrap">
+        <svg id="main-svg" viewBox="0 0 960 390" xmlns="http://www.w3.org/2000/svg"></svg>
+      </div>
+      <div class="sub-tabs">
+        <div class="btn-group" id="sub-tab-buttons">
+          <button data-tab="equity" class="active">淨值與超額</button>
+          <button data-tab="position">槓桿水位</button>
+          <button data-tab="indicator">副圖指標</button>
+        </div>
+        <span id="sub-legend" style="font-size:12px;color:var(--muted);"></span>
+      </div>
+      <div class="svg-wrap">
+        <svg id="sub-svg" viewBox="0 0 960 180" xmlns="http://www.w3.org/2000/svg"></svg>
+      </div>
+    </div>
+
+    <aside class="card trades-card">
+      <div class="section-head" style="margin-bottom:4px;">
+        <h2>歷史成交明細</h2>
+        <span id="trades-count" class="badge badge-gray">0 筆</span>
+      </div>
+      <div style="font-size:12px;color:var(--muted);">點擊任一列即可跳轉放大該交易區間</div>
+      <div class="trades-scroll">
+        <table class="trades">
+          <thead>
+            <tr>
+              <th>日期</th>
+              <th>方向</th>
+              <th>桶別</th>
+              <th style="text-align:right;">價位</th>
+              <th style="text-align:right;">報酬</th>
+            </tr>
+          </thead>
+          <tbody id="trades-tbody"></tbody>
+        </table>
+      </div>
+    </aside>
+  </section>
+
+  <div class="footer-note" id="footer-note"></div>
+</main>
+
+<div class="tooltip" id="tooltip"></div>
+<script id="viewer-bundle" type="application/json">__BUNDLE_JSON__</script>
+<script>
+(function() {
+  "use strict";
+__SCRIPT_UI__
+__SCRIPT_CHARTS__
+})();
+</script>
+</body>
+</html>
