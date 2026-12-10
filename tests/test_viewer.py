@@ -30,21 +30,11 @@ from twbacktest.viewer_config import (
 from twbacktest.viewer_engine import BucketEndState, compute_bucket_tomorrow, simulate_preset
 from twbacktest.viewer_html import render_viewer_html
 from twbacktest.windows import Windows
+from tests.fixtures import extract_embedded_bundle
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXAMPLE_VIEWER_TOML = os.path.join(REPO_ROOT, "examples", "viewer", "viewer.toml")
 EXAMPLE_PRESETS_DIR = os.path.join(REPO_ROOT, "examples", "viewer", "presets")
-
-
-def _extract_embedded_bundle(html_text: str) -> dict:
-    m = re.search(
-        r'<script id="viewer-bundle" type="application/json">(.*?)</script>',
-        html_text,
-        flags=re.DOTALL,
-    )
-    assert m is not None, "HTML 中找不到內嵌的 viewer-bundle JSON"
-    raw = m.group(1).replace("<\\/", "</")
-    return json.loads(raw)
 
 
 def _make_synthetic_market(closes: list[float], *, turnovers: list[float] | None = None) -> Market:
@@ -157,7 +147,7 @@ class ViewerDecoupledBundleTest(unittest.TestCase):
         # 嚴禁任何外部 CDN 相依
         self.assertNotIn("https://", out.replace("http://www.w3.org/2000/svg", ""))
         self.assertNotIn("cdn.", out.lower())
-        embedded = _extract_embedded_bundle(out)
+        embedded = extract_embedded_bundle(out)
         self.assertEqual(embedded["strategies"][0]["id"], "min_strat")
         # 行情過期提醒：容器（預設隱藏、位於頂欄前）、判斷函式與啟動呼叫都要在
         self.assertIn('id="stale-banner"', out)
@@ -473,7 +463,7 @@ class ViewerZeroLookaheadAndCliTest(unittest.TestCase):
             rc = main(["viewer", "--config", EXAMPLE_VIEWER_TOML, "--data-dir", data_dir, "--presets-dir", presets_dir, "--output", out_html])
             self.assertEqual(rc, 0)
             with open(out_html, encoding="utf-8") as f:
-                b1 = _extract_embedded_bundle(f.read())
+                b1 = extract_embedded_bundle(f.read())
             self.assertEqual(len(b1["strategies"]), 3)
 
             # 新增一份 preset 後重跑，選單自動增加
@@ -487,7 +477,7 @@ class ViewerZeroLookaheadAndCliTest(unittest.TestCase):
             rc2 = main(["viewer", "--config", EXAMPLE_VIEWER_TOML, "--data-dir", data_dir, "--presets-dir", presets_dir, "--output", out_html])
             self.assertEqual(rc2, 0)
             with open(out_html, encoding="utf-8") as f:
-                b2 = _extract_embedded_bundle(f.read())
+                b2 = extract_embedded_bundle(f.read())
             self.assertEqual(len(b2["strategies"]), 4)
             self.assertIn("extra_hold", [s["id"] for s in b2["strategies"]])
 
@@ -496,7 +486,7 @@ class ViewerZeroLookaheadAndCliTest(unittest.TestCase):
             rc3 = main(["viewer", "--config", EXAMPLE_VIEWER_TOML, "--data-dir", data_dir, "--presets-dir", presets_dir, "--output", out_html])
             self.assertEqual(rc3, 0)
             with open(out_html, encoding="utf-8") as f:
-                b3 = _extract_embedded_bundle(f.read())
+                b3 = extract_embedded_bundle(f.read())
             self.assertEqual(len(b3["strategies"]), 3)
 
 

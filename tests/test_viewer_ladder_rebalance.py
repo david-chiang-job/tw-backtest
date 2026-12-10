@@ -2,65 +2,15 @@
 
 from __future__ import annotations
 
-import tempfile
-import os
 import unittest
 
 import numpy as np
 
 from twbacktest.config import Account, ConfigError
-from twbacktest.data import Market, SourceFile, load_market
-from twbacktest.synthetic import write_csv, write_volume_csv
 from twbacktest.viewer_config import ViewerCosts, parse_portfolio_state, parse_preset
 from twbacktest.viewer_engine import preset_warmup_days, simulate_preset
 from twbacktest.viewer_replay import simulate_preset_full, simulate_preset_replay
-
-
-def _market_from_ohlc(dates, open_, high, low, close) -> Market:
-    src = SourceFile("<synthetic>", len(dates), str(dates[0]), str(dates[-1]), "0" * 64)
-    turn = np.full(len(dates), 1_000_000.0, dtype=np.float64)
-    return Market(
-        dates=dates,
-        open=open_,
-        high=high,
-        low=low,
-        close=close,
-        price_index=src,
-        total_return=src,
-        volume=turn,
-        turnover=turn,
-        transactions=turn,
-        volume_source=src,
-    )
-
-
-def _make_synthetic_market(days: int = 600, seed: int = 23) -> Market:
-    with tempfile.TemporaryDirectory() as tmp:
-        write_csv(tmp, days=days, seed=seed)
-        write_volume_csv(tmp, days=days, seed=seed)
-        return load_market(
-            os.path.join(tmp, "taiex.csv"),
-            os.path.join(tmp, "taiex-total-return.csv"),
-            volume=os.path.join(tmp, "taiex-volume.csv"),
-        )
-
-
-def _truncate_market(m: Market, cut: int) -> Market:
-    dates = m.dates[:cut]
-    src = SourceFile(m.price_index.name, len(dates), str(dates[0]), str(dates[-1]), m.price_index.sha256)
-    return Market(
-        dates=dates,
-        open=m.open[:cut],
-        high=m.high[:cut],
-        low=m.low[:cut],
-        close=m.close[:cut],
-        price_index=src,
-        total_return=src,
-        volume=m.volume[:cut] if m.volume is not None else None,
-        turnover=m.turnover[:cut] if m.turnover is not None else None,
-        transactions=m.transactions[:cut] if m.transactions is not None else None,
-        volume_source=src if m.volume_source is not None else None,
-    )
+from tests.fixtures import make_market_from_ohlc, make_synthetic_market, truncate_market
 
 
 class RvolMaLadderAndBandRebalanceTest(unittest.TestCase):
@@ -160,7 +110,7 @@ class RvolMaLadderAndBandRebalanceTest(unittest.TestCase):
         open_ = close.copy()
         high = close * 1.005
         low = close * 0.995
-        mkt = _market_from_ohlc(dates, open_, high, low, close)
+        mkt = make_market_from_ohlc(dates, open_, high, low, close)
 
         preset = parse_preset(
             {
@@ -181,7 +131,7 @@ class RvolMaLadderAndBandRebalanceTest(unittest.TestCase):
         )
 
         # 截斷至第 65 天（空手）：tomorrow_signals 應同時吐出兩段預掛價位與各 50% 預估下單金額
-        res_flat = simulate_preset_full(preset, _truncate_market(mkt, 65), Account(cash=1_000_000.0, cash_rate=0.0), ViewerCosts(buy_fee=0.0, sell_fee=0.0, sell_tax=0.0))
+        res_flat = simulate_preset_full(preset, truncate_market(mkt, 65), Account(cash=1_000_000.0, cash_rate=0.0), ViewerCosts(buy_fee=0.0, sell_fee=0.0, sell_tax=0.0))
         self.assertEqual(len(res_flat.trades), 0)
         conds_flat = res_flat.tomorrow_signals["buckets"][0]["conditions"]
         self.assertEqual(len(conds_flat), 2)
@@ -192,7 +142,7 @@ class RvolMaLadderAndBandRebalanceTest(unittest.TestCase):
         self.assertAlmostEqual(conds_flat[1]["estimated_order_amount"], 500_000.0, delta=1.0)
 
         # 截斷至第 72 天（已成交第 1 段，尚待第 2 段）：tomorrow_signals 應僅剩第 2 段買進與核心長抱
-        res_mid = simulate_preset_full(preset, _truncate_market(mkt, 72), Account(cash=1_000_000.0, cash_rate=0.0), ViewerCosts(buy_fee=0.0, sell_fee=0.0, sell_tax=0.0))
+        res_mid = simulate_preset_full(preset, truncate_market(mkt, 72), Account(cash=1_000_000.0, cash_rate=0.0), ViewerCosts(buy_fee=0.0, sell_fee=0.0, sell_tax=0.0))
         self.assertEqual(len(res_mid.trades), 1)
         self.assertIn("第 1 段", res_mid.trades[0].reason)
         conds_mid = res_mid.tomorrow_signals["buckets"][0]["conditions"]
@@ -218,7 +168,7 @@ class RvolMaLadderAndBandRebalanceTest(unittest.TestCase):
         open_ = close.copy()
         high = close * 1.005
         low = close * 0.995
-        mkt = _market_from_ohlc(dates, open_, high, low, close)
+        mkt = make_market_from_ohlc(dates, open_, high, low, close)
 
         preset = parse_preset(
             {
@@ -246,7 +196,7 @@ class RvolMaLadderAndBandRebalanceTest(unittest.TestCase):
             self.assertGreaterEqual(s.trade_return, 0.0)
 
         # 嚴格零停損驗證：透過 portfolio_state 設定高成本（帳面虧損）但持股比例超標 (>95%)，仍不可虧損減碼
-        loss_mkt = _market_from_ohlc(
+        loss_mkt = make_market_from_ohlc(
             np.array([np.datetime64("2024-01-25") + np.timedelta64(i, "D") for i in range(25)]),
             np.full(25, 100.0),
             np.full(25, 101.0),
@@ -287,7 +237,7 @@ class RvolMaLadderAndBandRebalanceTest(unittest.TestCase):
         self.assertEqual(rep.rebalance_stats["loss_sells"], 0)
 
     def test_six_cutoff_zero_lookahead_audit(self):
-        mkt = _make_synthetic_market(days=600, seed=31)
+        mkt = make_synthetic_market(days=600, seed=31)
         preset = parse_preset(
             {
                 "meta": {"id": "combo_audit", "name": "階梯與區間再平衡組合"},
@@ -356,7 +306,7 @@ class RvolMaLadderAndBandRebalanceTest(unittest.TestCase):
         cutoffs = [120, 200, 280, 360, 440, 520]
         for cut in cutoffs:
             with self.subTest(cut=cut):
-                sub_res = simulate_preset_full(preset, _truncate_market(mkt, cut), acc, cst)
+                sub_res = simulate_preset_full(preset, truncate_market(mkt, cut), acc, cst)
                 eq_diff = float(np.max(np.abs(sub_res.equity - full_res.equity[:cut])))
                 pos_diff = float(np.max(np.abs(sub_res.position - full_res.position[:cut])))
                 self.assertLessEqual(eq_diff, 1e-12)
