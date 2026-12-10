@@ -1,8 +1,9 @@
 """Tests for gain_graduate exit, strict_profit reentry_switch, and viewer leverage level."""
 from __future__ import annotations
 
+import unittest
+
 import numpy as np
-import pytest
 
 from twbacktest import multi_bucket, viewer_bundle, viewer_config, viewer_html
 from twbacktest.config import Account
@@ -66,52 +67,52 @@ def _make_preset(with_reentry: bool = True) -> PresetConfig:
     )
 
 
-def test_gain_graduate_and_reentry_switch_zero_loss():
-    mkt = _make_synthetic_market()
-    preset = _make_preset(with_reentry=True)
-    spec = multi_bucket.PortfolioSpec.from_preset(preset)
-    res = multi_bucket.run_multi_bucket(spec, mkt)
+class GainGraduateTest(unittest.TestCase):
+    def test_gain_graduate_and_reentry_switch_zero_loss(self):
+        mkt = _make_synthetic_market()
+        preset = _make_preset(with_reentry=True)
+        spec = multi_bucket.PortfolioSpec.from_preset(preset)
+        res = multi_bucket.run_multi_bucket(spec, mkt)
 
-    grad_sells = [t for t in res.trades if t.side == "sell" and "畢業轉入" in t.reason]
-    assert len(grad_sells) >= 1, "Expected at least one gain_graduate transfer"
-    for t in grad_sells:
-        assert t.trade_return is not None and t.trade_return >= 0.49
+        grad_sells = [t for t in res.trades if t.side == "sell" and "畢業轉入" in t.reason]
+        self.assertGreaterEqual(len(grad_sells), 1, "Expected at least one gain_graduate transfer")
+        for t in grad_sells:
+            self.assertIsNotNone(t.trade_return)
+            self.assertGreaterEqual(t.trade_return, 0.49)
 
-    # Zero loss sells across all trades
-    for t in res.trades:
-        if t.side == "sell" and t.trade_return is not None:
-            assert t.trade_return >= -1e-9
+        # Zero loss sells across all trades
+        for t in res.trades:
+            if t.side == "sell" and t.trade_return is not None:
+                self.assertGreaterEqual(t.trade_return, -1e-9)
 
-    # Effective leverage exceeds 1.0 when holding 2x bucket
-    assert float(np.max(res.effective_leverage)) > 1.05
+        # Effective leverage exceeds 1.0 when holding 2x bucket
+        self.assertGreater(float(np.max(res.effective_leverage)), 1.05)
 
+    def test_viewer_bundle_exposes_effective_leverage_and_html_uses_leverage_label(self):
+        mkt = _make_synthetic_market()
+        preset = _make_preset(with_reentry=True)
+        vc = ViewerConfig(data=None, presets_dir=".", output_html="out.html", account=Account(), costs=ViewerCosts())
+        bundle = viewer_bundle.build_viewer_bundle(vc, [preset], mkt)
+        s0 = bundle["strategies"][0]
+        self.assertIn("effective_leverage", s0)
+        self.assertEqual(len(s0["effective_leverage"]), len(s0["position"]))
+        self.assertGreater(max(s0["effective_leverage"]), max(s0["position"]) + 0.05)
 
-def test_viewer_bundle_exposes_effective_leverage_and_html_uses_leverage_label():
-    mkt = _make_synthetic_market()
-    preset = _make_preset(with_reentry=True)
-    vc = ViewerConfig(data=None, presets_dir=".", output_html="out.html", account=Account(), costs=ViewerCosts())
-    bundle = viewer_bundle.build_viewer_bundle(vc, [preset], mkt)
-    s0 = bundle["strategies"][0]
-    assert "effective_leverage" in s0
-    assert len(s0["effective_leverage"]) == len(s0["position"])
-    assert max(s0["effective_leverage"]) > max(s0["position"]) + 0.05
+        html_out = viewer_html.render_viewer_html(bundle)
+        self.assertIn("槓桿水位", html_out)
+        self.assertIn("正 2 以 2 倍曝險計", html_out)
 
-    html_out = viewer_html.render_viewer_html(bundle)
-    assert "槓桿水位" in html_out
-    assert "正 2 以 2 倍曝險計" in html_out
-
-
-def test_config_validation_rejects_invalid_graduate_target():
-    raw = {
-        "meta": {"id": "bad", "name": "Bad"},
-        "buckets": [
-            {
-                "name": "B1",
-                "weight": 1.0,
-                "entry": {"type": "ma_below", "days": 60, "threshold": -0.05},
-                "exit": {"type": "gain_graduate", "target_gain": 0.50, "graduate_target": "Missing"},
-            }
-        ],
-    }
-    with pytest.raises(viewer_config.ConfigError, match="不存在於"):
-        viewer_config.parse_preset(raw, source_name="bad.toml")
+    def test_config_validation_rejects_invalid_graduate_target(self):
+        raw = {
+            "meta": {"id": "bad", "name": "Bad"},
+            "buckets": [
+                {
+                    "name": "B1",
+                    "weight": 1.0,
+                    "entry": {"type": "ma_below", "days": 60, "threshold": -0.05},
+                    "exit": {"type": "gain_graduate", "target_gain": 0.50, "graduate_target": "Missing"},
+                }
+            ],
+        }
+        with self.assertRaisesRegex(viewer_config.ConfigError, "不存在於"):
+            viewer_config.parse_preset(raw, source_name="bad.toml")
