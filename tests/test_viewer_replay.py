@@ -11,6 +11,7 @@ import numpy as np
 
 from twbacktest.cli import main
 from twbacktest.config import Account, ConfigError
+from twbacktest.multi_bucket import PortfolioSpec, run_multi_bucket
 from twbacktest.synthetic import write_csv, write_volume_csv
 from twbacktest.viewer_config import ViewerCosts, parse_portfolio_state, parse_preset
 from twbacktest.viewer_replay import build_leveraged_nav, route_cash_underweight, simulate_preset_replay
@@ -142,6 +143,30 @@ class ViewerPortfolioStateAndLeverageTest(unittest.TestCase):
         if core1_cond["action"] == "buy":
             expected_amt = round(tm_buckets["核心1x"]["cash"] / (1.0 + ViewerCosts().buy_fee), 2)
             self.assertAlmostEqual(core1_cond["estimated_order_amount"], expected_amt, delta=0.02)
+
+    def test_tomorrow_bucket_cash_matches_final_cash(self):
+        market = make_synthetic_market(days=400, seed=11)
+        preset = self._make_four_bucket_preset()
+        spec = PortfolioSpec.from_preset(
+            preset,
+            default_account=Account(cash=1_000_000.0),
+            default_costs=ViewerCosts(),
+        )
+        res = run_multi_bucket(spec, market)
+        tm_buckets = res.tomorrow_signals["buckets"]
+        snaps = res.extra["bucket_snapshots"]
+
+        self.assertEqual(len(tm_buckets), len(spec.buckets))
+        self.assertEqual(len(snaps), len(spec.buckets))
+        self.assertGreater(float(np.max(res.final_cash)), 0.0)
+        self.assertGreater(max(tb["market_value"] for tb in tm_buckets), 0.0)
+
+        for k, (bucket, tb, snap) in enumerate(zip(spec.buckets, tm_buckets, snaps)):
+            with self.subTest(bucket=bucket.name):
+                self.assertEqual(tb["bucket"], bucket.name)
+                self.assertAlmostEqual(tb["cash"], round(float(res.final_cash[k]), 2), places=2)
+                self.assertAlmostEqual(tb["cash"], snap["cash"], places=2)
+                self.assertAlmostEqual(tb["total_value"], tb["cash"] + tb["market_value"], delta=0.01)
 
     def test_advanced_buckets_breakeven_and_incompatible_preset_skipped(self):
         n = 120
