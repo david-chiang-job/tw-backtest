@@ -213,6 +213,63 @@ class ViewerCoreParityTest(unittest.TestCase):
                 self.assertAlmostEqual(tr["price"], float(p_fill), delta=1e-4)
                 self.assertAlmostEqual(tr["qty"], float(qty_fill), delta=1e-4)
 
+    def test_tiers_daily_position_and_tomorrow_position_match_core_kernel(self):
+        """契約：當 tiers 策略的每日部位或明日持倉與核心引擎不符時，測試會紅。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p, t = write_csv(tmp, days=900, seed=1)
+            market = load_market(p, t)
+            presets = load_presets_dir(EXAMPLE_PRESETS_DIR)
+            tiers_preset = [x for x in presets if x.kind == "tiers"][0]
+
+            vcfg = load_viewer_config(
+                EXAMPLE_VIEWER_TOML,
+                data_dir=tmp,
+                presets_dir=EXAMPLE_PRESETS_DIR,
+                output_html=os.path.join(tmp, "out.html"),
+            )
+            bundle = build_viewer_bundle(vcfg, [tiers_preset], market)
+            s_out = bundle["strategies"][0]
+
+            # 直接向核心引擎取每日終點淨值，並由 fills.qty 獨立累計每日持股（不沿用 viewer_tiers 邏輯）
+            n = len(market.close)
+            strat = Strategy(tiers_preset.core_config, {})
+            sig = build_signals([strat], market, cache=IndicatorCache(market.close))
+            acc, fills = run_accounts_with_fills(
+                sig,
+                market,
+                np.array([0], dtype=np.int64),
+                np.arange(n, dtype=np.int64),
+                np.array([0, n], dtype=np.int64),
+                account=vcfg.account,
+                costs=vcfg.costs.to_core_costs(),
+                threads=1,
+            )
+
+            # 前提檢查：須同時經過空手、買進與減碼且末日持倉非零，避免零部位造成假綠
+            self.assertTrue(np.any(fills.qty > 0))
+            self.assertTrue(np.any(fills.qty < 0))
+
+            daily_qty = np.zeros(n, dtype=np.float64)
+            np.add.at(daily_qty, fills.day, fills.qty)
+            core_units = np.cumsum(daily_qty)
+            core_daily_nav = acc.nav[0]
+            expected_pos = np.where(core_daily_nav > 0.0, core_units * market.close / core_daily_nav, 0.0)
+
+            self.assertTrue(np.any(expected_pos == 0.0))
+            self.assertGreater(float(expected_pos[-1]), 0.0)
+
+            # 1. 每日 position 與 effective_leverage 逐日對上核心引擎（bundle 四捨五入至小數 4 位）
+            self.assertEqual(len(s_out["position"]), n)
+            np.testing.assert_allclose(s_out["position"], expected_pos, rtol=0, atol=1e-4)
+            np.testing.assert_allclose(s_out["effective_leverage"], expected_pos, rtol=0, atol=1e-4)
+
+            # 2. 明日訊號的目前持倉須等於最後一天的核心部位（tomorrow_signals 四捨五入至小數 6 位）
+            self.assertAlmostEqual(
+                s_out["tomorrow_signals"]["current_position"],
+                float(expected_pos[-1]),
+                delta=1e-6,
+            )
+
 
 class TomorrowSignalInverseTest(unittest.TestCase):
     def test_intraday_touch_ma_below_and_trailing_stop(self):
