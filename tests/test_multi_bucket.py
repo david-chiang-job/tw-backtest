@@ -9,55 +9,24 @@
 
 from __future__ import annotations
 
-import os
-import tempfile
 import unittest
 
 import numpy as np
 
 from twbacktest.config import Account
-from twbacktest.data import Market, SourceFile, load_market
+from twbacktest.data import Market
 from twbacktest.multi_bucket import (
     PortfolioSpec,
     run_multi_bucket,
     run_multi_bucket_windows,
 )
-from twbacktest.synthetic import write_csv, write_volume_csv
 from twbacktest.viewer_config import ViewerCosts, parse_preset
 from twbacktest.windows import Windows, build_windows
-
-
-def _make_synthetic_market(days: int = 800, seed: int = 41) -> Market:
-    with tempfile.TemporaryDirectory() as tmp:
-        write_csv(tmp, days=days, seed=seed)
-        write_volume_csv(tmp, days=days, seed=seed)
-        return load_market(
-            os.path.join(tmp, "taiex.csv"),
-            os.path.join(tmp, "taiex-total-return.csv"),
-            volume=os.path.join(tmp, "taiex-volume.csv"),
-        )
-
-
-def _truncate_market(m: Market, cut: int) -> Market:
-    dates = m.dates[:cut]
-    src = SourceFile(m.price_index.name, len(dates), str(dates[0]), str(dates[-1]), m.price_index.sha256)
-    return Market(
-        dates=dates,
-        open=m.open[:cut],
-        high=m.high[:cut],
-        low=m.low[:cut],
-        close=m.close[:cut],
-        price_index=src,
-        total_return=src,
-        volume=m.volume[:cut] if m.volume is not None else None,
-        turnover=m.turnover[:cut] if m.turnover is not None else None,
-        transactions=m.transactions[:cut] if m.transactions is not None else None,
-        volume_source=src if m.volume_source is not None else None,
-    )
+from tests.fixtures import make_synthetic_market, truncate_market
 
 
 def _python_window_metrics(spec: PortfolioSpec, mkt: Market, start: int, end: int):
-    sub_mkt = _truncate_market(mkt, end + 1)
+    sub_mkt = truncate_market(mkt, end + 1)
     res = run_multi_bucket(spec, sub_mkt, start_idx=start)
     eq = res.equity
     cash0 = float(spec.account.cash)
@@ -207,7 +176,7 @@ class MultiBucketCoreEngineTest(unittest.TestCase):
         )
 
     def test_python_vs_numba_exact_parity_all_rules(self):
-        mkt = _make_synthetic_market(days=700, seed=47)
+        mkt = make_synthetic_market(days=700, seed=47)
         # 選取多組不同起跑日與多終點（含 CSR 一對多終點）
         starts = np.array([0, 60, 140, 250, 380], dtype=np.int64)
         ends = np.array([250, 500, 699, 320, 699, 420, 699, 550, 699, 699], dtype=np.int64)
@@ -242,7 +211,7 @@ class MultiBucketCoreEngineTest(unittest.TestCase):
                         self.assertEqual(int(batch.loss_sells[e]), py_ls, f"loss_sells mismatch at ({st},{en})")
 
     def test_batch_six_cutoff_zero_lookahead(self):
-        mkt = _make_synthetic_market(days=600, seed=53)
+        mkt = make_synthetic_market(days=600, seed=53)
         spec = self._spec_ladder_funnel_swing()
         cutoffs = [120, 200, 280, 360, 440, 520]
         win_full = Windows(
@@ -262,13 +231,13 @@ class MultiBucketCoreEngineTest(unittest.TestCase):
                     kind=np.array(["cut"]),
                     key=np.array([-1], dtype=np.int64),
                 )
-                sub_b = run_multi_bucket_windows(spec, _truncate_market(mkt, cut), win_sub, threads=1)
+                sub_b = run_multi_bucket_windows(spec, truncate_market(mkt, cut), win_sub, threads=1)
                 self.assertLessEqual(abs(float(sub_b.nav[0]) - float(full_b.nav[idx])), 1e-12)
                 self.assertLessEqual(abs(float(sub_b.max_drawdown[0]) - float(full_b.max_drawdown[idx])), 1e-12)
                 self.assertEqual(int(sub_b.trade_count[0]), int(full_b.trade_count[idx]))
 
     def test_rolling_windows_integration_with_build_windows(self):
-        mkt = _make_synthetic_market(days=600, seed=61)
+        mkt = make_synthetic_market(days=600, seed=61)
         spec = self._spec_ladder_funnel_swing()
         win = build_windows(mkt.dates, mkt.close, {"fixed": {"lengths": [120, 240]}})
         batch = run_multi_bucket_windows(spec, mkt, win)

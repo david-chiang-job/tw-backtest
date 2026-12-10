@@ -13,72 +13,19 @@ import numpy as np
 
 from twbacktest.cli import main
 from twbacktest.config import Account, ConfigError
-from twbacktest.data import Market, SourceFile, load_market
 from twbacktest.synthetic import write_csv, write_volume_csv
 from twbacktest.viewer_config import ViewerCosts, parse_portfolio_state, parse_preset
 from twbacktest.viewer_replay import build_leveraged_nav, route_cash_underweight, simulate_preset_replay
+from tests.fixtures import (
+    extract_embedded_bundle,
+    make_market_from_ohlc,
+    make_synthetic_market,
+    truncate_market,
+)
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXAMPLE_VIEWER_TOML = os.path.join(REPO_ROOT, "examples", "viewer", "viewer.toml")
 EXAMPLE_PORTFOLIO_STATE = os.path.join(REPO_ROOT, "examples", "viewer", "portfolio_state.toml")
-
-
-def _extract_embedded_bundle(html_text: str) -> dict:
-    m = re.search(
-        r'<script id="viewer-bundle" type="application/json">(.*?)</script>',
-        html_text,
-        flags=re.DOTALL,
-    )
-    assert m is not None, "HTML 中找不到內嵌的 viewer-bundle JSON"
-    raw = m.group(1).replace("<\\/", "</")
-    return json.loads(raw)
-
-
-def _synthetic_market_from_arrays(dates, open_, high, low, close) -> Market:
-    src = SourceFile("<memory>", len(dates), str(dates[0]), str(dates[-1]), "0" * 64)
-    turn = np.full(len(dates), 1_000_000.0, dtype=np.float64)
-    return Market(
-        dates=dates,
-        open=open_,
-        high=high,
-        low=low,
-        close=close,
-        price_index=src,
-        total_return=src,
-        volume=turn,
-        turnover=turn,
-        transactions=turn,
-        volume_source=src,
-    )
-
-
-def _make_market(days: int = 400, seed: int = 11) -> Market:
-    with tempfile.TemporaryDirectory() as tmp:
-        write_csv(tmp, days=days, seed=seed)
-        write_volume_csv(tmp, days=days, seed=seed)
-        return load_market(
-            os.path.join(tmp, "taiex.csv"),
-            os.path.join(tmp, "taiex-total-return.csv"),
-            volume=os.path.join(tmp, "taiex-volume.csv"),
-        )
-
-
-def _truncate_market(m: Market, cut: int) -> Market:
-    dates = m.dates[:cut]
-    src = SourceFile(m.price_index.name, len(dates), str(dates[0]), str(dates[-1]), m.price_index.sha256)
-    return Market(
-        dates=dates,
-        open=m.open[:cut],
-        high=m.high[:cut],
-        low=m.low[:cut],
-        close=m.close[:cut],
-        price_index=src,
-        total_return=src,
-        volume=m.volume[:cut] if m.volume is not None else None,
-        turnover=m.turnover[:cut] if m.turnover is not None else None,
-        transactions=m.transactions[:cut] if m.transactions is not None else None,
-        volume_source=src if m.volume_source is not None else None,
-    )
 
 
 class ViewerPortfolioStateAndLeverageTest(unittest.TestCase):
@@ -136,7 +83,7 @@ class ViewerPortfolioStateAndLeverageTest(unittest.TestCase):
         )
 
     def test_simple_mode_fill_priority_unrealized_return_and_identity(self):
-        market = _make_market(days=400, seed=11)
+        market = make_synthetic_market(days=400, seed=11)
         preset = self._make_four_bucket_preset()
         last_date = str(market.dates[-1])
         ps = parse_portfolio_state(
@@ -173,7 +120,7 @@ class ViewerPortfolioStateAndLeverageTest(unittest.TestCase):
         self.assertTrue(snaps2["波段桶"]["cost_assumed"])
 
     def test_non_trading_day_alignment_and_tomorrow_order_amounts(self):
-        market = _make_market(days=300, seed=12)
+        market = make_synthetic_market(days=300, seed=12)
         preset = self._make_four_bucket_preset()
         weekend_str = None
         expected_prev = None
@@ -208,7 +155,7 @@ class ViewerPortfolioStateAndLeverageTest(unittest.TestCase):
         open_ = close.copy()
         high = close * 1.01
         low = close * 0.99
-        market = _synthetic_market_from_arrays(dates, open_, high, low, close)
+        market = make_market_from_ohlc(dates, open_, high, low, close)
 
         preset = parse_preset(
             {
@@ -263,7 +210,7 @@ class ViewerPortfolioStateAndLeverageTest(unittest.TestCase):
         open_ = close * 0.999
         high = close * 1.005
         low = close * 0.995
-        market = _synthetic_market_from_arrays(dates, open_, high, low, close)
+        market = make_market_from_ohlc(dates, open_, high, low, close)
         preset = self._make_four_bucket_preset(reb_mode="funnel_guardrail", core_cash_mode="buy_now", guardrail_band=0.05)
 
         ps = parse_portfolio_state(
@@ -288,7 +235,7 @@ class ViewerPortfolioStateAndLeverageTest(unittest.TestCase):
         self.assertLessEqual(abs(snap_sum - rep.tomorrow_signals["total_nav"]), 1e-2)
 
     def test_replay_zero_lookahead_truncation(self):
-        market = _make_market(days=450, seed=19)
+        market = make_synthetic_market(days=450, seed=19)
         preset = self._make_four_bucket_preset()
         as_of = str(market.dates[200])
         ps = parse_portfolio_state(
@@ -303,7 +250,7 @@ class ViewerPortfolioStateAndLeverageTest(unittest.TestCase):
         full_rep = simulate_preset_replay(preset, market, Account(), ViewerCosts(), ps)
         self.assertIsNotNone(full_rep)
         for cut in (260, 340, 410):
-            sub_m = _truncate_market(market, cut)
+            sub_m = truncate_market(market, cut)
             sub_rep = simulate_preset_replay(preset, sub_m, Account(), ViewerCosts(), ps)
             self.assertIsNotNone(sub_rep)
             ln = len(sub_rep.equity)
@@ -339,7 +286,7 @@ class ViewerPortfolioStateAndLeverageTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             with open(out_html, encoding="utf-8") as f:
                 html_text = f.read()
-            bundle = _extract_embedded_bundle(html_text)
+            bundle = extract_embedded_bundle(html_text)
             self.assertIn("portfolio_state", bundle["meta"])
             replayed = [s for s in bundle["strategies"] if s.get("replay") is not None]
             self.assertGreaterEqual(len(replayed), 2)
@@ -354,7 +301,7 @@ def test_matched_exposure_baseline_for_leveraged_preset():
     from twbacktest.viewer_config import load_viewer_config, parse_preset
     from twbacktest.viewer_replay import run_matched_baseline_series
 
-    market = _make_market(days=420)
+    market = make_synthetic_market(days=420)
     vc = replace(
         load_viewer_config("examples/viewer/viewer.toml"),
         account=Account(cash=1_000_000.0, cash_rate=0.015),
@@ -417,8 +364,8 @@ class SignalAnchorReplayContractTest(unittest.TestCase):
         low = close * 0.995
 
         preset = self._make_swing_preset()
-        mkt_at_asof = _synthetic_market_from_arrays(dates[:61], open_[:61], high[:61], low[:61], close[:61])
-        mkt_full = _synthetic_market_from_arrays(dates, open_, high, low, close)
+        mkt_at_asof = make_market_from_ohlc(dates[:61], open_[:61], high[:61], low[:61], close[:61])
+        mkt_full = make_market_from_ohlc(dates, open_, high, low, close)
 
         # 預設 inherit_strategy：在 as_of_date 當天應已繼承歷史買訊與波段高點 112，且移動停利已啟動
         ps_inherit = parse_portfolio_state(
@@ -471,8 +418,8 @@ class SignalAnchorReplayContractTest(unittest.TestCase):
         high = close * 1.005
         low = close * 0.995
         preset = self._make_swing_preset()
-        mkt_asof = _synthetic_market_from_arrays(dates[:61], open_[:61], high[:61], low[:61], close[:61])
-        mkt_full = _synthetic_market_from_arrays(dates, open_, high, low, close)
+        mkt_asof = make_market_from_ohlc(dates[:61], open_[:61], high[:61], low[:61], close[:61])
+        mkt_full = make_market_from_ohlc(dates, open_, high, low, close)
 
         # fallback_cost_basis（預設）：標記過渡倉，尚未啟動移動停利
         ps_fb = parse_portfolio_state(
@@ -515,7 +462,7 @@ class SignalAnchorReplayContractTest(unittest.TestCase):
         open_ = close.copy()
         high = close * 1.005
         low = close * 0.995
-        mkt = _synthetic_market_from_arrays(dates, open_, high, low, close)
+        mkt = make_market_from_ohlc(dates, open_, high, low, close)
         preset = self._make_swing_preset()
 
         # manual by signal_entry_date：自動從 day 20 (85.0) 算至 as_of_date，波段高點自動抓到 115.0 並啟動移動停利
