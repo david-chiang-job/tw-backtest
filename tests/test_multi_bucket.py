@@ -15,11 +15,8 @@ import numpy as np
 
 from twbacktest.config import Account
 from twbacktest.data import Market
-from twbacktest.multi_bucket import (
-    PortfolioSpec,
-    run_multi_bucket,
-    run_multi_bucket_windows,
-)
+from twbacktest.multi_bucket import PortfolioSpec, run_multi_bucket
+from twbacktest.multi_bucket_numba import run_multi_bucket_windows
 from twbacktest.viewer_config import ViewerCosts, parse_preset
 from twbacktest.windows import Windows, build_windows
 from tests.fixtures import make_synthetic_market, truncate_market

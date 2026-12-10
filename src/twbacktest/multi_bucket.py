@@ -545,6 +545,3 @@ def run_multi_bucket(
     for d in range(st.loop_start, st.n):
         run_simulation_day(st, d)
     return assemble_multi_bucket_result(st)
-
-
-from .multi_bucket_numba import run_multi_bucket_windows  # noqa: E402,F401
